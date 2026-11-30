@@ -39,12 +39,19 @@ services:
       - "127.0.0.1:5433:5432"
 
     environment:
-      POSTGRES_DB: lakehouse
-      POSTGRES_USER: ${POSTGRES_USER:?Usuario requerido}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Password requerido}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER:?Usuario admin requerido}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Password admin requerido}
+      CATALOG_DB_PASSWORD: ${CATALOG_DB_PASSWORD:?Password catalogo requerido}
+      INGESTION_DB_PASSWORD: ${INGESTION_DB_PASSWORD:?Password ingesta requerido}
+      MV_REFRESH_DB_PASSWORD: ${MV_REFRESH_DB_PASSWORD:?Password refresh requerido}
+      DUCKDB_DB_PASSWORD: ${DUCKDB_DB_PASSWORD:?Password DuckDB requerido}
+
 
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./sql/preentrega06.sql:/docker-entrypoint-initdb.d/01_preentrega06.sql:ro
+      - ./sql/postgres/99_set_passwords.sh:/docker-entrypoint-initdb.d/99_set_passwords.sh:ro
 
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d lakehouse"]
@@ -71,8 +78,8 @@ services:
       AWS_SECRET_ACCESS_KEY: test
       AWS_REGION: us-east-1
       AWS_DEFAULT_REGION: us-east-1
-      POSTGRES_USER: ${POSTGRES_USER:?Usuario requerido}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Password requerido}
+      POSTGRES_USER: ${CATALOG_DB_USER:?Usuario catalogo requerido}
+      POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:?Password catalogo requerido}
 
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
@@ -96,8 +103,8 @@ services:
       AWS_SECRET_ACCESS_KEY: test
       AWS_REGION: us-east-1
       AWS_DEFAULT_REGION: us-east-1
-      POSTGRES_USER: ${POSTGRES_USER:?Usuario requerido}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Password requerido}
+      POSTGRES_USER: ${CATALOG_DB_USER:?Usuario catalogo requerido}
+      POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:?Password catalogo requerido}
 
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
