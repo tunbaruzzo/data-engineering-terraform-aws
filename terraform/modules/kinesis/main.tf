@@ -8,7 +8,7 @@
 resource "aws_kinesis_stream" "ingestion" {
 
   # Nombre dinamico basado en el entorno.
-  name = "data-engineering-${var.environment}-ingestion"
+  name = coalesce(var.stream_name, "data-engineering-${var.environment}-ingestion")
 
   # Capacidad de escritura y lectura del stream.
   shard_count = var.shard_count
@@ -18,12 +18,12 @@ resource "aws_kinesis_stream" "ingestion" {
     stream_mode = "PROVISIONED"
   }
 
-  # Cifrado de los datos almacenados en el stream.
-  encryption_type = "KMS"
-  kms_key_id      = "alias/aws/kinesis"
+  # Cifrado KMS habilitado por defecto; LocalStack puede desactivarlo.
+  encryption_type = var.enable_kinesis_kms ? "KMS" : "NONE"
+  kms_key_id      = var.enable_kinesis_kms ? var.kinesis_kms_key_id : null
 
-  # Tiempo de retencion de los registros: 24 horas.
-  retention_period = 24
+  # Tiempo de retencion parametrizado (horas).
+  retention_period = var.retention_hours
 
   # Etiquetas para identificar y organizar recursos.
   tags = {

@@ -98,30 +98,35 @@ data "aws_iam_policy_document" "firehose_permissions" {
     ]
 
     resources = [
-      "${aws_cloudwatch_log_group.firehose.arn}:log-stream:*"
+      aws_cloudwatch_log_stream.firehose.arn
     ]
   }
 
-  # Permite utilizar la clave KMS administrada por AWS
-  # para descifrar registros del stream.
-  statement {
-    sid    = "DecryptKinesisRecords"
-    effect = "Allow"
+  # Permisos de lectura KMS solo si el stream usa cifrado KMS.
+  dynamic "statement" {
+    for_each = var.enable_kinesis_kms ? [1] : []
 
-    actions = [
-      "kms:Decrypt",
-      "kms:GenerateDataKey"
-    ]
+    content {
+      sid    = "DecryptKinesisRecords"
+      effect = "Allow"
 
-    resources = [
-      data.aws_kms_key.kinesis.arn
-    ]
+      actions = ["kms:Decrypt"]
+
+      resources = [data.aws_kms_key.kinesis[0].arn]
+
+      condition {
+        test     = "StringEquals"
+        variable = "kms:EncryptionContext:aws:kinesis:arn"
+        values   = [aws_kinesis_stream.ingestion.arn]
+      }
+    }
   }
 }
 
-# Clave KMS administrada por AWS para Kinesis.
+# No consultar claves KMS en el entorno que no utiliza cifrado KMS.
 data "aws_kms_key" "kinesis" {
-  key_id = "alias/aws/kinesis"
+  count  = var.enable_kinesis_kms ? 1 : 0
+  key_id = aws_kinesis_stream.ingestion.kms_key_id
 }
 
 # Asocia la politica de permisos con el rol Firehose.

@@ -17,8 +17,8 @@ variable "shard_count" {
   default     = 2
 
   validation {
-    condition     = var.shard_count >= 2
-    error_message = "El stream debe tener al menos 2 shards."
+    condition     = var.shard_count >= 2 && floor(var.shard_count) == var.shard_count
+    error_message = "El stream debe tener una cantidad entera de al menos 2 shards."
   }
 }
 
@@ -35,4 +35,36 @@ variable "data_prefix" {
   description = "Prefijo S3 para los datos crudos"
   type        = string
   default     = "bronze"
+}
+
+# Nombre opcional para conservar la nomenclatura de cada entorno.
+variable "stream_name" {
+  description = "Nombre del stream; null utiliza el nombre historico por entorno"
+  type        = string
+  default     = null
+}
+
+variable "retention_hours" {
+  description = "Retencion del stream en horas"
+  type        = number
+  default     = 24
+
+  validation {
+    condition     = var.retention_hours >= 24 && var.retention_hours <= 8760 && floor(var.retention_hours) == var.retention_hours
+    error_message = "La retencion debe ser un numero entero entre 24 y 8760 horas."
+  }
+}
+
+variable "enable_kinesis_kms" {
+  description = "Habilitar cifrado KMS del stream; desactivar solo en el laboratorio local"
+  type        = bool
+  default     = true
+  nullable    = false
+}
+
+variable "kinesis_kms_key_id" {
+  description = "Identificador de la clave KMS del stream"
+  type        = string
+  default     = "alias/aws/kinesis"
+  nullable    = false
 }

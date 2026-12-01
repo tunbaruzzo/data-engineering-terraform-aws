@@ -21,15 +21,16 @@
 
 # Crea el bucket principal de datos.
 #
-# El nombre incluye:
+# Por defecto, el nombre incluye:
 # - el proyecto
 # - el entorno
 # - el ID de la cuenta AWS
 #
 # Esto ayuda a garantizar que el nombre sea único globalmente.
+# Cada entorno puede proporcionar un nombre explícito mediante bucket_name.
 resource "aws_s3_bucket" "data_lake" {
 
-  bucket = "data-engineering-${var.environment}-${var.aws_account_id}"
+  bucket = coalesce(var.bucket_name, "data-engineering-${var.environment}-${var.aws_account_id}")
 
   tags = {
     Name        = "${var.environment}-data-lake"

@@ -25,7 +25,7 @@ data "aws_caller_identity" "current" {}
 # ============================================================
 
 # Este rol podrá ser asumido por servicios como
-# AWS Lambda o Managed Service for Apache Flink.
+# Amazon Managed Service for Apache Flink.
 resource "aws_iam_role" "data_processing_execution" {
 
   name = "${var.environment}-data-processing-execution-role"
@@ -41,10 +41,7 @@ resource "aws_iam_role" "data_processing_execution" {
         Action = "sts:AssumeRole"
 
         Principal = {
-          Service = [
-            "lambda.amazonaws.com",
-            "kinesisanalytics.amazonaws.com"
-          ]
+          Service = "kinesisanalytics.amazonaws.com"
         }
       }
     ]
@@ -104,7 +101,7 @@ resource "aws_iam_policy" "data_processing_s3" {
         Condition = {
           StringLike = {
             "s3:prefix" = [
-              "${var.data_prefix}",
+              "${var.data_prefix}/",
               "${var.data_prefix}/*"
             ]
           }
@@ -162,8 +159,9 @@ resource "aws_iam_role" "audit_readonly" {
 
   name = "${var.environment}-audit-readonly-role"
 
-  # Permite que identidades pertenecientes a nuestra
-  # propia cuenta AWS puedan asumir este rol.
+  # Permite configurar los principales autorizados. Si no se
+  # indican, conserva la delegacion historica a la cuenta.
+  # La delegacion no equivale a acceso automatico para todos los usuarios.
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
 
@@ -173,7 +171,7 @@ resource "aws_iam_role" "audit_readonly" {
         Action = "sts:AssumeRole"
 
         Principal = {
-          AWS = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"
+          AWS = length(var.audit_trusted_principal_arns) > 0 ? var.audit_trusted_principal_arns : ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"]
         }
       }
     ]
@@ -191,14 +189,58 @@ resource "aws_iam_role" "audit_readonly" {
 # PERMISOS DE SOLO LECTURA PARA AUDITORÍA
 # ============================================================
 
-# Asociamos al rol de auditoría la política administrada
-# ReadOnlyAccess de AWS.
-#
-# Esto permite consultar recursos sin otorgar permisos
-# de creación, modificación o eliminación.
+# Politica propia, limitada a los prefijos de datos autorizados.
+# Los prefijos adicionales se configuran desde cada entorno.
+locals {
+  audit_data_prefixes = distinct(concat(
+    [trim(var.data_prefix, "/")],
+    [for prefix in var.audit_additional_data_prefixes : trim(prefix, "/")]
+  ))
+}
+
+resource "aws_iam_policy" "audit_readonly" {
+  name        = "${var.environment}-data-audit-readonly-policy"
+  description = "Lectura de datos del proyecto en prefijos S3 autorizados"
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "ReadBucketLocation"
+        Effect   = "Allow"
+        Action   = ["s3:GetBucketLocation"]
+        Resource = var.data_bucket_arn
+      },
+      {
+        Sid      = "ListAuthorizedPrefixes"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = var.data_bucket_arn
+        Condition = {
+          StringLike = {
+            "s3:prefix" = flatten([
+              for prefix in local.audit_data_prefixes : ["${prefix}/", "${prefix}/*"]
+            ])
+          }
+        }
+      },
+      {
+        Sid      = "ReadAuthorizedObjects"
+        Effect   = "Allow"
+        Action   = ["s3:GetObject"]
+        Resource = [for prefix in local.audit_data_prefixes : "${var.data_bucket_arn}/${prefix}/*"]
+      }
+    ]
+  })
+
+  tags = {
+    Name        = "${var.environment}-data-audit-readonly-policy"
+    Environment = var.environment
+    Project     = "data-engineering"
+  }
+}
+
 resource "aws_iam_role_policy_attachment" "audit_readonly" {
-
-  role = aws_iam_role.audit_readonly.name
-
-  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+  role       = aws_iam_role.audit_readonly.name
+  policy_arn = aws_iam_policy.audit_readonly.arn
 }

@@ -51,10 +51,10 @@ resource "aws_subnet" "private_a" {
   vpc_id = aws_vpc.main.id
 
   # Rango IP exclusivo para esta subred.
-  cidr_block = "10.0.1.0/24"
+  cidr_block = var.private_subnet_a_cidr
 
   # Primera zona de disponibilidad.
-  availability_zone = "${var.aws_region}a"
+  availability_zone = coalesce(var.private_subnet_a_az, "${var.aws_region}a")
 
   # Al ser una subred privada, no asignamos
   # automáticamente IP pública a las instancias.
@@ -77,10 +77,10 @@ resource "aws_subnet" "private_b" {
   vpc_id = aws_vpc.main.id
 
   # Segundo rango IP, distinto al de la primera subred.
-  cidr_block = "10.0.2.0/24"
+  cidr_block = var.private_subnet_b_cidr
 
   # Segunda zona de disponibilidad.
-  availability_zone = "${var.aws_region}b"
+  availability_zone = coalesce(var.private_subnet_b_az, "${var.aws_region}b")
 
   # Tampoco asigna IP pública automáticamente.
   map_public_ip_on_launch = false

@@ -30,3 +30,11 @@ variable "data_prefix" {
   type        = string
   default     = "bronze"
 }
+
+# Nombre explícito opcional del bucket de datos.
+# Si no se configura, se conserva el nombre histórico generado.
+variable "bucket_name" {
+  description = "Nombre explícito del bucket de datos; null conserva el nombre generado"
+  type        = string
+  default     = null
+}
