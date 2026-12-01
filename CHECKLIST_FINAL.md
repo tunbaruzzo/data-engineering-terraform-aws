@@ -206,9 +206,9 @@ Evidencia: 01.
 - [x] [O] Guardar y verificar esta versión priorizada de CHECKLIST_FINAL.md, con las evidencias 01 y 02 registradas.
 - [x] [O] Incorporar el archivo mediante git add -- CHECKLIST_FINAL.md y validar el stage definitivo con git diff --cached --check; comprobar ausencia de cambios y archivos nuevos fuera del stage, rama correcta y tres stashes intactos.
 - [x] [O] Revisar coherencia del README transitorio y del checklist; actualizar únicamente el estado comprobado, sin reescribir el README definitivo.
-- [ ] [O] Realizar el primer commit estructural del Capstone.
-- [ ] [O] Publicar feature/capstone-realtime en GitHub.
-- [ ] [O] Verificar sincronización local/remota y registrar el hash del commit estructural. Cerrar 1.3 únicamente después de esta comprobación.
+- [x] [O] Realizar el primer commit estructural del Capstone.
+- [x] [O] Publicar feature/capstone-realtime en GitHub.
+- [x] [O] Verificar sincronización local/remota y registrar el hash del commit estructural. Cerrar 1.3 únicamente después de esta comprobación.
 
 Evidencias: 01 y 02.
 
