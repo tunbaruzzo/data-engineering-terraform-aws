@@ -79,8 +79,15 @@ def validate_event(event):
         if not isinstance(event[field], str) or not event[field].strip():
             return False
 
-    # Validar valores de negocio.
-    if event["event_type"] not in {"compra", "pago", "devolucion"}:
+    # Compatibilidad con los contratos de eventos anteriores
+    # y el productor del Lakehouse local.
+    if event["event_type"] not in {
+        "compra",
+        "pago",
+        "devolucion",
+        "PURCHASE",
+        "REFUND"
+    }:
         return False
 
     if event["currency"] != "ARS":
@@ -91,7 +98,15 @@ def validate_event(event):
     if isinstance(amount, bool) or not isinstance(amount, (int, float)):
         return False
 
-    if not 100 <= amount <= 50000:
+    # Mantener el rango original para eventos anteriores.
+    # Admitir importes menores en el contrato Lakehouse.
+    minimum_amount = (
+        0.01
+        if event["event_type"] in {"PURCHASE", "REFUND"}
+        else 100
+    )
+
+    if not minimum_amount <= amount <= 50000:
         return False
 
     # Validar fecha ISO-8601 con zona horaria UTC.

@@ -53,3 +53,47 @@ output "audit_readonly_role_arn" {
   description = "ARN del rol de auditoría de solo lectura"
   value       = module.identity.audit_readonly_role_arn
 }
+
+
+# ============================================================
+# OUTPUTS REDSHIFT SERVERLESS
+# PRE-ENTREGA 06 - DATA ENGINEERING
+# ============================================================
+
+# Las salidas retornan null cuando Redshift se encuentra
+# deshabilitado, evitando errores de indice.
+
+output "redshift_namespace_name" {
+  description = "Nombre del namespace Redshift Serverless"
+  value       = try(module.redshift[0].namespace_name, null)
+}
+
+output "redshift_namespace_arn" {
+  description = "ARN del namespace Redshift Serverless"
+  value       = try(module.redshift[0].namespace_arn, null)
+}
+
+output "redshift_workgroup_name" {
+  description = "Nombre del workgroup Redshift Serverless"
+  value       = try(module.redshift[0].workgroup_name, null)
+}
+
+output "redshift_workgroup_arn" {
+  description = "ARN del workgroup Redshift Serverless"
+  value       = try(module.redshift[0].workgroup_arn, null)
+}
+
+output "redshift_iam_role_arn" {
+  description = "ARN del rol IAM de Redshift"
+  value       = try(module.redshift[0].iam_role_arn, null)
+}
+
+output "redshift_security_group_id" {
+  description = "ID del Security Group de Redshift"
+  value       = try(module.redshift[0].security_group_id, null)
+}
+
+output "redshift_database_name" {
+  description = "Nombre de la base de datos analitica"
+  value       = try(module.redshift[0].database_name, null)
+}

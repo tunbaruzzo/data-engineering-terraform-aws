@@ -1,6 +1,6 @@
 # Data Engineering — Infraestructura, streaming y Lakehouse
 
-Proyecto de Data Engineering desarrollado progresivamente mediante **Terraform (Infrastructure as Code)** sobre AWS y laboratorios locales con Kubernetes y Docker Compose. Incluye infraestructura base, ingesta de eventos hacia **S3 Bronze**, procesamiento streaming con **Apache Flink** y una capa analítica **Lakehouse con Apache Iceberg, S3, JdbcCatalog sobre PostgreSQL y AWS Glue Data Catalog**. Cada pre-entrega describe su alcance, validación y limitaciones.
+Proyecto de Data Engineering desarrollado progresivamente mediante **Terraform (Infrastructure as Code)** sobre AWS y laboratorios locales con Kubernetes y Docker Compose. Incluye infraestructura base, ingesta de eventos hacia **S3 Bronze**, procesamiento streaming con **Apache Flink** y una capa analítica **Lakehouse con Apache Iceberg, S3, JdbcCatalog sobre PostgreSQL y AWS Glue Data Catalog**. La Pre-entrega 06 incorpora una rama de ingesta directa a PostgreSQL, analítica mediante vistas materializadas, integración de ambas ramas con DuckDB y una definición Terraform de Redshift Serverless validada estáticamente. Cada pre-entrega describe su alcance, validación y limitaciones.
 
 | Parámetro | Valor |
 |---|---|
@@ -11,6 +11,8 @@ Proyecto de Data Engineering desarrollado progresivamente mediante **Terraform (
 | Almacenamiento de datos crudos | Amazon S3, prefijo `bronze/` |
 | Almacenamiento analítico | Apache Iceberg sobre S3 (AWS Glue) y S3 LocalStack (JdbcCatalog sobre PostgreSQL) |
 | Procesamiento streaming | Apache Flink (Java / PyFlink); laboratorio alternativo Kafka + Spark en Kubernetes |
+| Analítica caliente e integrada | PostgreSQL (JSONB y vista materializada), DuckDB (PostgreSQL + Iceberg) |
+| Evolución AWS de la analítica | Redshift Serverless e IAM: Terraform validado, sin despliegue en la Pre-entrega 06 |
 
 ## Pre-entrega 1 — Infraestructura base con Terraform y AWS
 
@@ -852,6 +854,8 @@ Persistir las métricas procesadas por Flink como una tabla transaccional de Apa
 
 ### Laboratorio local — LocalStack, PostgreSQL y Apache Iceberg
 
+> **Compatibilidad con la Pre-entrega 06:** esta sección conserva los resultados históricos del 26/11. La configuración vigente de la rama `feature/redshift-analytics` se explica en la Pre-entrega 06 al final de este documento. Para un entorno nuevo utilizar las credenciales y la inicialización consolidada allí descritas; no repetir el despliegue sobre volúmenes existentes sin revisar su estado.
+
 #### Arquitectura
 
 ```mermaid
@@ -926,7 +930,7 @@ python -m pip install -r app/requirements.txt
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Completar `LOCALSTACK_AUTH_TOKEN`, `POSTGRES_USER` y `POSTGRES_PASSWORD` en `.env`. No publicar el token ni las credenciales reales. Las credenciales AWS de prueba `test/test` se utilizan únicamente contra LocalStack.
+Completar `LOCALSTACK_AUTH_TOKEN` y las variables vigentes de `.env.example`: `POSTGRES_ADMIN_USER`, `POSTGRES_ADMIN_PASSWORD`, `CATALOG_DB_USER`, `CATALOG_DB_PASSWORD` y las credenciales de servicio de la Pre-entrega 06. `POSTGRES_DB` identifica la base `lakehouse`. No publicar el token ni las credenciales reales. Las credenciales AWS de prueba `test/test` se utilizan únicamente contra LocalStack. Las variables `POSTGRES_USER` y `POSTGRES_PASSWORD` ya no se definen en `.env`; Compose conserva esos nombres internamente en los contenedores.
 
 ```powershell
 docker compose config --quiet
@@ -955,7 +959,7 @@ tflocal apply
 cd ..
 ```
 
-La configuración utiliza endpoints locales explícitos y credenciales ficticias. El recurso `aws_glue_catalog_database.lakehouse_db` está declarado con `count = 0` para validarlo sin intentar crear Glue en LocalStack; la definición activa de AWS se conserva en `modules/lakehouse/main.tf`.
+La siguiente descripción y el resultado de cinco recursos corresponden a la ejecución histórica de la Pre-entrega 05. Para la infraestructura vigente de la 06 seguir su sección de Terraform local. La configuración utiliza endpoints locales explícitos y credenciales ficticias. El recurso `aws_glue_catalog_database.lakehouse_db` está declarado con `count = 0` para validarlo sin intentar crear Glue en LocalStack; la definición activa de AWS se conserva en `modules/lakehouse/main.tf`.
 
 En un entorno nuevo, el plan contempla cinco recursos: bucket S3 `lakehouse`, configuración de versionado, Kinesis Data Stream `data-engineering-local-stream` (dos shards), rol IAM de Flink y política IAM asociada. Los permisos incluyen `glue:GetTable`, `glue:CreateTable`, `glue:UpdateTable`, lectura/listado de S3 y escritura de objetos restringida a `warehouse/*`, además de los permisos de lectura de Kinesis. El rol representa la configuración de ejecución para AWS; el proceso Flink local usa las credenciales ficticias de LocalStack y no asume ese rol.
 
@@ -1000,8 +1004,8 @@ La clase `LakehouseJob.java` configura `CatalogLoader.custom` con las siguientes
 |---|---|
 | Implementación | `org.apache.iceberg.jdbc.JdbcCatalog` |
 | `uri` | `jdbc:postgresql://postgres:5432/lakehouse` |
-| `jdbc.user` | Variable de entorno `POSTGRES_USER` |
-| `jdbc.password` | Variable de entorno `POSTGRES_PASSWORD` |
+| `jdbc.user` | Variable interna de Flink `POSTGRES_USER`, asignada desde `CATALOG_DB_USER` |
+| `jdbc.password` | Variable interna de Flink `POSTGRES_PASSWORD`, asignada desde `CATALOG_DB_PASSWORD` |
 | `warehouse` | `s3://lakehouse/warehouse` |
 | `io-impl` | `org.apache.iceberg.aws.s3.S3FileIO` |
 | `s3.endpoint` | `http://localstack:4566` |
@@ -1010,7 +1014,7 @@ La clase `LakehouseJob.java` configura `CatalogLoader.custom` con las siguientes
 | `s3.access-key-id` / `s3.secret-access-key` | `test` / `test` |
 | Namespace / tabla | `lakehouse_db.transaction_metrics` |
 
-El código crea el namespace y la tabla si no existen, utilizando el esquema explícito y el particionado diario. Si la tabla ya existe, no la elimina ni recrea.
+El código crea el namespace y la tabla si no existen, utilizando el esquema explícito y el particionado diario. Si la tabla ya existe, no la elimina ni recrea. En la configuración de la 06, el SQL de inicialización crea las tablas internas del catálogo JDBC y concede al usuario `lakehouse_user` los permisos necesarios; ese usuario no necesita crear objetos en `public`.
 
 Obtener el ARN del stream local, copiar el JAR e iniciar Flink:
 
@@ -1110,6 +1114,8 @@ También se observaron un manifiesto Avro (`-m0.avro`), una lista de manifiestos
 
 #### 8. Verificar el registro en PostgreSQL
 
+Los siguientes comandos de inspección utilizan el usuario interno de PostgreSQL (administrador en una instalación nueva de la 06). No son la conexión de servicio de Flink ni de DuckDB; se reservan para diagnóstico local.
+
 ```powershell
 $pgUser = docker compose exec -T postgres printenv POSTGRES_USER
 
@@ -1204,13 +1210,13 @@ Para migrar se debe modificar la implementación del catálogo en `CatalogLoader
 
 Para reproducir el laboratorio seguir las secciones 1–9 en orden. Maven reconstruye el JAR, `app/requirements.txt` registra las versiones Python utilizadas y `infra/.terraform.lock.hcl` fija los providers seleccionados. Las imágenes y extensiones requieren descarga inicial; la imagen LocalStack con etiqueta `latest` puede cambiar. El ensayo documentado no incluye recuperación ante fallos, múltiples escritores ni una prueba de carga.
 
-Para detener los contenedores sin eliminar sus volúmenes:
+Para detener los contenedores conservando sus instancias y volúmenes (procedimiento adoptado en la 06):
 
 ```powershell
-docker compose down
+docker compose stop
 ```
 
-Se conservan los volúmenes de PostgreSQL y LocalStack; la conservación de recursos de LocalStack depende de su mecanismo de persistencia. No se configuró almacenamiento externo de checkpoints de Flink, por lo que no debe asumirse la recuperación automática de su estado al recrear contenedores. El estado local de Terraform se conserva en `infra/` y no se versiona. No se requieren operaciones sobre AWS real para ejecutar este laboratorio.
+Para reanudar los contenedores existentes, `docker compose start` no los recrea ni incorpora las modificaciones recientes del YAML. Verificar el estado y las credenciales antes de operar. La conservación de recursos de LocalStack depende de su mecanismo de persistencia. No se configuró almacenamiento externo de checkpoints de Flink, por lo que no debe asumirse la recuperación automática de su estado al detener o recrear contenedores. No utilizar `down -v` para una pausa. El estado local de Terraform se conserva en `infra/` y no se versiona. No se requieren operaciones sobre AWS real para ejecutar este laboratorio.
 
 **Resultado del laboratorio:** se verificó el recorrido Python/Boto3 → Kinesis LocalStack → Flink → IcebergSink Java → S3 LocalStack, con PostgreSQL como JdbcCatalog y DuckDB como motor de consulta. La prueba demostró persistencia de datos y metadatos, actualización del catálogo y consistencia de las métricas, con cinco checkpoints completados y cero fallidos en el momento de la captura.
 
@@ -1352,7 +1358,7 @@ La captura del resultado se conserva como `evidencias/preentrega-05/10_reproduci
 
 Se desplegaron temporalmente los recursos con Terraform, se inició Managed Flink y se enviaron **seis eventos sintéticos** a Kinesis con Boto3, distribuidos de manera explícita entre los dos shards: **tres en el shard 0 y tres en el shard 1**.
 
-Cuatro transacciones correspondían a una ventana anterior; dos eventos adicionales, con timestamps posteriores, ayudaron al avance de los watermarks. Se utilizaron los tipos `compra` y `recarga` para verificar las agrupaciones. El tipo `recarga` fue parte de esta **prueba manual**: el productor habitual `scripts/producer_flink.py` genera y valida `compra`, `pago` y `devolucion`. El campo `event_type` del esquema de lectura de Flink admite texto y no restringe por sí mismo esos valores.
+Cuatro transacciones correspondían a una ventana anterior; dos eventos adicionales, con timestamps posteriores, ayudaron al avance de los watermarks. Se utilizaron los tipos `compra` y `recarga` para verificar las agrupaciones. El tipo `recarga` fue parte de esta **prueba manual**: el productor habitual `scripts/producer_flink.py` genera `compra`, `pago` y `devolucion`; durante aquella prueba esos eran los tipos de su contrato original. En la 06, el validador se amplió para admitir también `PURCHASE` y `REFUND`. El campo `event_type` del esquema de lectura de Flink admite texto y no restringe por sí mismo esos valores.
 
 **Resultados comprobados en la ventana UTC `2026-11-19 19:35:00`–`19:36:00`:**
 
@@ -1514,3 +1520,481 @@ La consulta SQL de Athena también recuperó las dos filas esperadas. Las correc
 ### Resultado de la Pre-entrega 05
 
 El proyecto conserva dos variantes de persistencia Iceberg: el laboratorio local con JdbcCatalog sobre PostgreSQL y escritura explícita mediante IcebergSink Java, y la implementación AWS con Glue Data Catalog y PyFlink SQL. Ambas cuentan con pruebas funcionales documentadas de agregación y consulta. La ejecución local del 26/11/2026 verificó todos los componentes del recorrido con datos ficticios, sin volver a desplegar servicios en AWS.
+
+---
+
+## Pre-entrega 06 — Analítica en tiempo real con PostgreSQL, DuckDB y Redshift Serverless
+
+### Objetivo y alcance
+
+Extender el Lakehouse de la Pre-entrega 05 con un segundo recorrido de los eventos de Kinesis, destinado a la consulta de datos recientes. El laboratorio utiliza **LocalStack, PostgreSQL y DuckDB**: la rama caliente recibe los eventos directamente desde Kinesis, sin pasar por S3, y la rama histórica conserva las agregaciones de Flink en Iceberg. DuckDB consulta ambas fuentes en una misma sesión y compara los resultados de una ventana cerrada.
+
+La variante AWS de esta etapa incorpora las definiciones de **Redshift Serverless e IAM mediante Terraform**. Se realizó únicamente validación estática del entorno AWS, sin desplegar Redshift ni ejecutar streaming ingestion real. Las pruebas locales se efectuaron los días 29 y 30/11/2026.
+
+### Arquitectura integrada
+
+```mermaid
+flowchart LR
+    P[Productor Python / Boto3] --> K[Kinesis LocalStack - 2 shards]
+    subgraph H[ Rama histórica ]
+        F[Flink Java - Event Time] --> I[IcebergSink - ventanas de 60 s]
+        I --> S[S3 LocalStack - Parquet y metadata]
+        I --> C[PostgreSQL - JdbcCatalog]
+    end
+    subgraph R[ Rama caliente ]
+        B[Consumidor Python / Boto3] --> T[PostgreSQL - RAW JSONB]
+        B --> CP[Checkpoints por shard]
+        T --> M[Vista materializada analytics.mv_transactions]
+        RF[Refresco periódico - 60 s] -.-> M
+    end
+    K --> F
+    K --> B
+    C --> D[DuckDB - JOIN por ventana y tipo]
+    S --> D
+    M --> D
+    TF[Terraform local - infra/] -.-> K
+    TF -.-> S
+    AWS[Terraform AWS - Redshift Serverless e IAM] -.-> V[Validación estática - sin despliegue]
+```
+
+Los checkpoints de Flink y los del consumidor PostgreSQL son mecanismos independientes: los primeros coordinan el estado del procesamiento y los commits de Iceberg; los segundos registran el progreso confirmado de lectura de cada shard. La integración compara agregados de ambas ramas, no combina eventos RAW con filas históricas como si tuvieran la misma granularidad.
+
+### Componentes y versiones
+
+| Componente | Configuración de la 06 |
+|---|---|
+| Docker Compose | Proyecto `data-engineering-pre05`, reutilizado de la 05; servicios `localstack`, `postgres`, `jobmanager`, `taskmanager` |
+| LocalStack | Imagen `localstack/localstack:latest` heredada; endpoint del host `http://127.0.0.1:4566` |
+| Kinesis | `data-engineering-local-stream`, `us-east-1`, modo PROVISIONED, dos shards |
+| S3 | Bucket `lakehouse`, versionado habilitado; warehouse `s3://lakehouse/warehouse` |
+| PostgreSQL | 16.16, base `lakehouse`, esquema `analytics`, puerto host 5433 y puerto interno 5432 |
+| Flink / Java | Flink 1.20.5, Java 11; JAR reconstruido con Maven |
+| Iceberg | 1.10.1, tabla `lakehouse_db.transaction_metrics`, catálogo `jdbc_catalog`, formato v2, Parquet y particionado diario |
+| Procesamiento | Ventanas de 60 s, watermarks de 10 s, checkpoints EXACTLY_ONCE cada 60 s |
+| Python | Boto3 1.43.114, botocore 1.43.114, psycopg 3.3.9 y python-dotenv 1.2.4, según `requirements.txt` |
+| DuckDB | Extensiones `postgres`, `httpfs`, `iceberg`; dependencias de `app/requirements.txt` |
+| Terraform AWS | Provider AWS 6.68.0 observado en la validación del entorno `dev` |
+
+### Estructura relevante del repositorio
+
+```text
+docker-compose.yml
+.env.example
+requirements.txt
+README.md
+infra/                          # Terraform exclusivamente local
+app/
+├── pom.xml
+├── requirements.txt
+├── producer_local.py
+├── query_iceberg.py
+├── query_integrated.py
+└── src/main/java/com/dataengineering/LakehouseJob.java
+scripts/
+├── producer_flink.py
+├── consumer_kinesis_postgres.py
+├── producer_local_test.py
+├── refresh_materialized_view.py
+├── verify_failure_recovery.py
+└── verify_idempotent_replay.py
+sql/
+├── preentrega06.sql
+└── postgres/99_set_passwords.sh
+modules/redshift/
+├── variables.tf
+├── iam.tf
+├── main.tf
+└── outputs.tf
+environments/dev/               # Terraform AWS; no aplicar para la 06
+tests/test_producer_flink.py
+```
+
+El directorio redundante `environments/local/` se retiró del repositorio y se respaldó junto con su estado fuera de Git. La infraestructura local activa se administra exclusivamente desde `infra/`. Los ocho SQL iniciales de PostgreSQL se consolidaron en `sql/preentrega06.sql` y se respaldaron fuera del repositorio. El script de contraseñas sigue separado para no incorporar valores sensibles al SQL de esquema. El JOIN de DuckDB se ejecuta desde `app/query_integrated.py`. Su SQL también se incluye en el apéndice 09 de `sql/preentrega06.sql`, completamente comentado y después del `COMMIT`, para documentar la integración sin ejecutar instrucciones de DuckDB durante la inicialización de PostgreSQL.
+
+### Preparación y configuración del entorno
+
+Receta para un **laboratorio nuevo e independiente**. No ejecutar sobre volúmenes existentes sin revisar su estado y los datos conservados.
+
+Requisitos: Windows PowerShell, Docker Desktop, Python, Git, Java 11, Maven, Terraform y acceso a Internet para dependencias, extensiones e imágenes. Utilizar los archivos de dependencias del repositorio.
+
+Desde la raíz:
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m pip install -r app/requirements.txt
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+Completar `.env` a partir de `.env.example`, sin copiar credenciales al README ni a Git. Conservar las claves y parámetros adicionales definidos en la plantilla. Variables principales:
+
+| Variable / grupo | Valor o propósito |
+|---|---|
+| `LOCALSTACK_AUTH_TOKEN` | Token válido de LocalStack, privado |
+| `POSTGRES_DB` | `lakehouse` |
+| `POSTGRES_ADMIN_USER` | `postgres` |
+| `POSTGRES_ADMIN_PASSWORD` | Contraseña privada del administrador |
+| `CATALOG_DB_USER`, `CATALOG_DB_PASSWORD` | Usuario `lakehouse_user` y su contraseña privada |
+| `INGESTION_DB_USER`, `INGESTION_DB_PASSWORD` | Usuario `ingestion_app` y su contraseña privada |
+| `INGESTION_DB_HOST`, `INGESTION_DB_PORT` | `127.0.0.1`, `5433` |
+| `MV_REFRESH_DB_USER`, `MV_REFRESH_DB_PASSWORD` | Usuario `mv_refresh_app` y su contraseña privada |
+| `MV_REFRESH_INTERVAL_SECONDS` | `60` |
+| `DUCKDB_DB_USER`, `DUCKDB_DB_PASSWORD` | Usuario `duckdb_app` y su contraseña privada |
+| Hosts y puertos de los servicios de consulta/refresco | Usar los nombres de la plantilla; host local y puerto `5433` |
+| `KINESIS_ENDPOINT_URL` | `http://127.0.0.1:4566` |
+| `KINESIS_STREAM_NAME` | `data-engineering-local-stream` |
+| `KINESIS_REGION` | `us-east-1` |
+
+`POSTGRES_USER` y `POSTGRES_PASSWORD` se retiraron de `.env` y `.env.example`. Compose los mantiene como variables internas del contenedor PostgreSQL, con valores de administración, y de los contenedores Flink, con valores del usuario de catálogo. La aplicación Java no necesita cambiar sus nombres de entorno. El healthcheck de PostgreSQL utiliza `$$POSTGRES_USER`, que Compose deja para expansión dentro del contenedor.
+
+```powershell
+docker compose config --quiet
+```
+
+No ejecutar `docker compose config` sin `--quiet` al compartir una captura, pues puede imprimir valores sensibles. La configuración estática final fue validada el 30/11.
+
+### Orden resumido de ejecución local
+
+Para un laboratorio nuevo, seguir este orden (los comandos detallados se desarrollan en las secciones siguientes):
+
+1. Preparar dependencias y `.env`; verificar que los scripts shell tengan finales LF y validar Compose.
+2. Iniciar Compose y esperar la inicialización automática de PostgreSQL: primero el SQL consolidado, luego el script de credenciales. No ejecutar el SQL manualmente de nuevo como paso obligatorio.
+3. Crear y verificar la infraestructura de LocalStack con Terraform, revisando el plan antes de aplicar.
+4. Compilar y arrancar Flink; esperar `RUNNING` y publicar una sola vez los eventos de prueba.
+5. Ejecutar el consumidor de Kinesis a PostgreSQL; verificar RAW y checkpoints por shard.
+6. Refrescar la vista materializada y esperar que Flink confirme la ventana cerrada mediante un checkpoint.
+7. Ejecutar las consultas de monitoreo y el JOIN integrado en DuckDB para la ventana UTC de esa ejecución.
+
+La validación Terraform de Redshift es independiente del laboratorio local.
+
+### Inicialización automática y permisos PostgreSQL
+
+Para una instalación nueva, iniciar los servicios declarados en Compose y esperar a que estén disponibles:
+
+```powershell
+docker compose up -d
+docker compose ps
+Invoke-RestMethod http://localhost:8081/overview | Select-Object taskmanagers,'slots-total','slots-available'
+```
+
+El servicio `postgres` monta los archivos en modo de solo lectura:
+
+| Origen | Destino |
+|---|---|
+| `sql/preentrega06.sql` | `/docker-entrypoint-initdb.d/01_preentrega06.sql` |
+| `sql/postgres/99_set_passwords.sh` | `/docker-entrypoint-initdb.d/99_set_passwords.sh` |
+
+La imagen oficial ejecuta estos archivos al inicializar un directorio de datos vacío. El SQL crea los objetos y roles en una transacción `BEGIN/COMMIT`. El script shell, con finales de línea LF, habilita los usuarios de servicio y configura sus contraseñas mediante `psql` y `\getenv`, sin almacenar secretos en Git. Para garantizar LF también al clonar en Windows con `core.autocrlf=true`, se incorporó la regla `*.sh text eol=lf` en `.gitattributes`. Se verificaron la regla y los finales LF del script antes de publicar.
+
+Los objetos principales son:
+
+- `analytics.kinesis_events`: tabla RAW con `payload JSONB`, `event_time`, `approximate_arrival_timestamp` de Kinesis y `arrival_timestamp` generado en PostgreSQL.
+- `analytics.kinesis_checkpoints`: último número de secuencia confirmado por stream y shard.
+- `analytics.kinesis_rejected_events`: estructura prevista para eventos inválidos; aún no utilizada por el consumidor.
+- `analytics.mv_transactions`: vista materializada con extracción y conversión explícita de campos del JSON (UUID, NUMERIC y TIMESTAMPTZ) y métricas de latencia.
+- `public.iceberg_tables` y `public.iceberg_namespace_properties`: tablas de metadatos del catálogo JDBC, no contienen los datos Parquet.
+
+| Usuario / rol | Alcance |
+|---|---|
+| `postgres` | Administración e inicialización; único superusuario del entorno nuevo validado |
+| `lakehouse_user` | Catálogo Iceberg; USAGE en `public`, sin CREATE; SELECT/INSERT/UPDATE/DELETE sobre las dos tablas JDBC |
+| `ingestion_writer` (NOLOGIN), `ingestion_app` | Persistencia de RAW y checkpoints; permisos acotados para las operaciones de ingesta |
+| `analytics_reader` (NOLOGIN) | Rol de lectura analítica definido en el SQL |
+| `mv_refresh_owner` (NOLOGIN), `mv_refresh_app` | Propietario de la vista y usuario de refresco; membresía INHERIT TRUE, SET FALSE |
+| `duckdb_reader` (NOLOGIN), `duckdb_app` | Lectura analítica y SELECT sobre `public.iceberg_tables` para resolver metadatos Iceberg |
+
+Se validó el SQL consolidado desde cero y su segunda ejecución, con los objetos esperados y avisos NOTICE sin errores. Se probó además el arranque automático en un contenedor aislado con volumen nuevo, y las cuatro autenticaciones de servicio por TCP: **4/4 correctas**, con acceso sin contraseña rechazado en los cuatro casos. El script de inicialización no vuelve a ejecutarse automáticamente cuando se reutiliza un volumen ya inicializado; cambiar `.env` no rota por sí solo las contraseñas almacenadas.
+
+### Infraestructura local con Terraform
+
+`infra/` contiene el provider AWS con endpoints explícitos de LocalStack y credenciales ficticias. El estado local `infra/terraform.tfstate` debe permanecer fuera de Git. Antes de aplicar, comprobar que todos los endpoints relevantes sean locales y revisar el plan completo. La infraestructura local no utiliza el backend remoto del entorno AWS.
+
+Receta de referencia desde la raíz, solamente para un laboratorio nuevo con LocalStack disponible (la secuencia de la 05 utilizó `tflocal`; la configuración de la 06 declara los endpoints locales directamente):
+
+```powershell
+terraform -chdir=infra init
+terraform -chdir=infra validate
+terraform -chdir=infra plan
+```
+
+Solo después de verificar que el plan corresponde a LocalStack y que no hay eliminaciones inesperadas, aplicar de forma interactiva y revisar nuevamente el plan mostrado:
+
+```powershell
+terraform -chdir=infra apply
+```
+
+En la ejecución de la 06 se observó `4 to add, 0 to change, 0 to destroy` y luego `4 added, 0 changed, 0 destroyed`. Este resultado corresponde a esa ejecución, no al plan de cinco recursos de la 05.
+
+```powershell
+docker compose exec -T localstack awslocal s3api get-bucket-versioning --bucket lakehouse
+docker compose exec -T localstack awslocal kinesis describe-stream-summary --stream-name data-engineering-local-stream --query 'StreamDescriptionSummary.{Status:StreamStatus,Shards:OpenShardCount}'
+```
+
+Resultado: versionado `Enabled`, stream `ACTIVE` con dos shards. No ejecutar `terraform destroy` ni aplicar contra el directorio respaldado.
+
+### Rama histórica — Flink, Iceberg y catálogo JDBC
+
+Reconstruir el JAR y obtener el ARN del stream local como en el laboratorio de la 05:
+
+```powershell
+mvn -f app/pom.xml clean package
+$streamArn = docker compose exec -T localstack env AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url=http://localhost:4566 kinesis describe-stream-summary --stream-name data-engineering-local-stream --query StreamDescriptionSummary.StreamARN --output text
+docker compose cp app/target/lakehouse-local.jar jobmanager:/tmp/lakehouse-local.jar
+docker compose exec -T jobmanager flink run -d -c com.dataengineering.LakehouseJob /tmp/lakehouse-local.jar $streamArn
+```
+
+Comprobar el estado `RUNNING` en [Flink Dashboard](http://localhost:8081/) antes de publicar. En un entorno nuevo y sin ejecuciones previas, enviar una sola vez los seis eventos de prueba:
+
+```powershell
+python app/producer_local.py
+```
+
+Esperar el avance del watermark y al menos un checkpoint posterior que confirme la escritura. Para verificar el catálogo y consultar Iceberg, seguir las secciones 7–9 del laboratorio local de la 05, obteniendo siempre la referencia `metadata_location` vigente; no reutilizar el UUID de un archivo histórico.
+
+**Resultado observado el 29/11:** job `e873397d5733bba8840357b12366e8c7` en RUNNING, cuatro operadores activos, backpressure 0 % en el momento de la observación, tres checkpoints completados y cero fallidos. Se verificaron archivos Parquet, Avro y JSON y el registro JDBC de los metadatos.
+
+Durante la recuperación del laboratorio se encontró una referencia JDBC a metadatos inexistentes en S3 LocalStack. Se realizó previamente un dump PostgreSQL de formato CUSTOM, validado con `pg_restore -l` y SHA256, y se retiró únicamente la fila inconsistente de `public.iceberg_tables` correspondiente a `jdbc_catalog / lakehouse_db / transaction_metrics`. Flink reconstruyó la tabla. El respaldo se conserva fuera del repositorio. En el entorno utilizado, los objetos S3 esperados no estaban disponibles al retomar el laboratorio, mientras que PostgreSQL conservaba las referencias del catálogo. Antes de intervenir, comprobar la ubicación vigente y respaldar el catálogo; no borrar referencias válidas.
+
+### Rama caliente — Ingesta directa desde Kinesis
+
+```powershell
+python scripts/consumer_kinesis_postgres.py
+```
+
+El consumidor comprueba que el endpoint sea HTTP local en el puerto 4566 y que PostgreSQL utilice localhost/127.0.0.1 y el puerto 5433. Boto3 recibe explícitamente las credenciales ficticias `test/test`. La conexión a PostgreSQL usa `ingestion_app`. No utiliza S3 para recibir los eventos.
+
+Flujo de lectura y persistencia:
+
+1. Descubre los shards mediante la API Kinesis.
+2. Consulta el checkpoint PostgreSQL de cada shard.
+3. Utiliza `TRIM_HORIZON` si no existe checkpoint o `AFTER_SEQUENCE_NUMBER` para continuar desde la secuencia confirmada.
+4. Lee hasta 100 registros por shard en cada ejecución, convierte los bytes a JSON y valida el contrato de eventos. El contrato mantiene los tipos anteriores (`compra`, `pago`, `devolucion`) y admite `PURCHASE` y `REFUND` para el Lakehouse. El importe máximo es 50.000 ARS; el mínimo es 100 para el contrato anterior y 0,01 para el local.
+5. Inserta el evento y actualiza el checkpoint en una misma transacción PostgreSQL. La conversión del identificador de transacción a UUID se realiza al persistir.
+6. Finaliza una vez procesado el lote de cada shard. Volver a invocar para consumir nuevos registros; no es aún un servicio continuo.
+
+### Checkpoints, idempotencia y recuperación
+
+La clave primaria de RAW es `(stream_name, shard_id, sequence_number)` y existe además `UNIQUE (stream_name, transaction_id)`. La clave de checkpoints es `(stream_name, shard_id)`. El consumidor comprueba el checkpoint con `FOR UPDATE`, descarta secuencias ya confirmadas y evita retrocesos en su actualización numérica.
+
+La versión final utiliza `ON CONFLICT DO NOTHING` para la inserción de RAW, cubriendo ambas restricciones de unicidad. Una secuencia nueva con UUID repetido no inserta otra fila, pero permite confirmar el progreso del shard. El criterio elegido es **first write wins**: la primera fila se conserva incluso si un evento posterior con el mismo UUID presenta otro importe.
+
+Pruebas del consumidor realizadas con datos de laboratorio:
+
+| Prueba | Resultado |
+|---|---|
+| Reanudación desde checkpoint | Continuación desde `AFTER_SEQUENCE_NUMBER` |
+| `scripts/verify_failure_recovery.py` | 6 filas iniciales; fallo simulado antes del checkpoint; rollback correcto, checkpoint sin cambios y recuperación correcta; 7 filas finales |
+| `scripts/producer_local_test.py` | Un evento explícitamente dirigido a cada shard mediante ExplicitHashKey |
+| Estado RAW tras pruebas auxiliares | 8 filas en shard 0, 1 en shard 1: 9 filas; dos checkpoints independientes |
+| `scripts/verify_idempotent_replay.py` | 2/2 shards validados, sin duplicados y sin cambios de checkpoints |
+
+Los scripts de recuperación y el productor auxiliar alteran el estado del laboratorio de pruebas. Ejecutarlos únicamente de forma controlada, después de comprobar el JOIN de la ventana principal; no repetirlos sobre datos conservados sin revisar sus efectos.
+
+#### Regresión del productor y prueba funcional de UUID (30/11)
+
+```powershell
+python -m unittest discover -s tests -p "test_producer_flink.py" -v
+python -m py_compile scripts/consumer_kinesis_postgres.py
+```
+
+Resultado: **10/10 tests unitarios** del productor original, sin errores ni fallos; compilación sintáctica correcta del consumidor. Los tests cubren el contrato original del productor.
+
+Se ejecutó adicionalmente la función real `persist_valid_record()` contra un PostgreSQL temporal aislado, usando `ingestion_app` y registros Kinesis sintéticos. Se probaron secuencias nuevas y repetidas, un UUID repetido desde otro shard con contenido diferente, avance independiente de checkpoints, conservación del contenido original y procesamiento posterior.
+
+Resultado: **11/11 validaciones**, dos filas persistidas, dos UUID únicos, checkpoint del shard 0 = 102 y del shard 1 = 200. El contenedor, volumen anónimo y variables de prueba se eliminaron. La prueba funcional se ejecutó mediante un bloque Python sobre PostgreSQL temporal aislado.
+
+### Vista materializada y refresco periódico
+
+`analytics.mv_transactions` transforma los datos RAW en campos analíticos tipados. Tiene un índice único por `(stream_name, transaction_id)` que permite el refresco concurrente. El usuario de refresco utiliza permisos específicos y no es superusuario.
+
+Después de procesar los eventos, ejecutar un refresco único:
+
+```powershell
+python scripts/refresh_materialized_view.py
+```
+
+Para el modo periódico, utilizar otra terminal con el entorno virtual activo:
+
+```powershell
+python scripts/refresh_materialized_view.py --loop
+```
+
+El script utiliza `REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.mv_transactions` e intervalo `MV_REFRESH_INTERVAL_SECONDS=60`. Se comprobó el refresco concurrente y tres ejecuciones periódicas exitosas; se detuvo el loop con Ctrl+C. Esta programación es un proceso manual del laboratorio, no un servicio de alta disponibilidad ni una programación administrada de Redshift.
+
+#### Diferencias con el refresco de Amazon Redshift
+
+| Aspecto | PostgreSQL del laboratorio | Redshift Serverless (diseño AWS de referencia) |
+|---|---|---|
+| Ingesta caliente | Consumidor Python/Boto3 escribe en RAW | Ingesta nativa desde Kinesis mediante una vista materializada de streaming |
+| Refresco | `REFRESH MATERIALIZED VIEW CONCURRENTLY` desde un script Python periódico | Refresco manual o automático con `AUTO REFRESH YES`, cuando se configura |
+| Cálculo | Reejecuta la consulta de la vista; `CONCURRENTLY` permite lecturas durante el refresco, no equivale a mantenimiento incremental de la consulta | El motor puede mantener vistas de forma incremental según su definición; las vistas de streaming deben admitir ese mantenimiento |
+| Alcance en esta entrega | Implementado y probado en PostgreSQL | Comparación conceptual: solo se validó Terraform, sin crear ni refrescar vistas en Redshift real |
+
+La ingesta de streaming de Redshift no requiere S3 como etapa intermedia: al refrescar su vista materializada, el servicio consume registros del stream. No todas las definiciones de vistas admiten refresco incremental y el refresco automático no implica una latencia fija garantizada. El intervalo de 60 segundos de nuestro script corresponde exclusivamente al laboratorio PostgreSQL. Referencias oficiales de AWS: [Streaming ingestion to a materialized view](https://docs.aws.amazon.com/redshift/latest/dg/materialized-view-streaming-ingestion.html), [Refreshing a materialized view](https://docs.aws.amazon.com/redshift/latest/dg/materialized-view-refresh.html) y [Getting started with Kinesis streaming ingestion](https://docs.aws.amazon.com/en_en/redshift/latest/dg/materialized-view-streaming-ingestion-getting-started.html).
+
+### Monitoreo de lag y freshness
+
+La vista expone `ingestion_lag_seconds` y `end_to_end_latency_seconds`. La primera métrica mide la demora desde la llegada aproximada a Kinesis hasta la persistencia en PostgreSQL; la segunda incluye el tiempo desde el timestamp del evento hasta su persistencia. El lag y la latencia se expresan en segundos.
+
+Consulta ejecutada sobre la vista (PostgreSQL; evidencia 28):
+
+```sql
+SELECT event_type,
+       COUNT(*) AS total_events,
+       ROUND(AVG(ingestion_lag_seconds)::numeric, 2) AS avg_ingestion_lag_s,
+       ROUND(MAX(ingestion_lag_seconds)::numeric, 2) AS max_ingestion_lag_s,
+       ROUND(AVG(end_to_end_latency_seconds)::numeric, 2) AS avg_e2e_latency_s,
+       ROUND(MAX(end_to_end_latency_seconds)::numeric, 2) AS max_e2e_latency_s
+FROM analytics.mv_transactions
+GROUP BY event_type
+ORDER BY event_type;
+```
+
+Como control adicional de freshness y de sincronización RAW/MV, se ejecutó la siguiente consulta (evidencia 29). La antigüedad desde el último evento y la antigüedad desde su última ingesta son indicadores distintos; elegir explícitamente cuál se utiliza para cada SLA:
+
+```sql
+SELECT NOW() AS query_time,
+       MAX(event_time) AS latest_event_time,
+       ROUND(EXTRACT(EPOCH FROM (NOW() - MAX(event_time)))::numeric, 2) AS freshness_seconds,
+       COUNT(*) AS mv_events,
+       (SELECT COUNT(*) FROM analytics.kinesis_events) AS raw_events
+FROM analytics.mv_transactions;
+```
+
+**Resultados observados en la prueba inicial (29/11):**
+
+| Tipo | Lag promedio de ingesta (s) | Latencia promedio end-to-end (s) |
+|---|---:|---:|
+| PURCHASE | 739,53 | 855,40 |
+| REFUND | 739,51 | 860,41 |
+
+Freshness observada: **1331,90 s** (evidencia 29); RAW = 6 y MV = 6 en el momento del control. Los tiempos incluyen esperas de ejecución manual.
+
+### Integración analítica de PostgreSQL e Iceberg con DuckDB
+
+El script `app/query_integrated.py` usa las extensiones `postgres`, `httpfs` e `iceberg`. Adjunta PostgreSQL con `ATTACH` en modo `READ_ONLY` usando `duckdb_app`, obtiene la referencia vigente de metadatos desde `public.iceberg_tables` y configura S3 con endpoint `localhost:4566`, estilo path, sin SSL y credenciales ficticias. Consulta Iceberg con `iceberg_scan` y agrega la rama caliente por la misma ventana y tipo de evento.
+
+Se realiza un **FULL OUTER JOIN** por `window_start`, `window_end` y `event_type`, normalizando las fechas a UTC y comparando cantidad, suma y promedio con tolerancia decimal. Así se pueden detectar grupos ausentes en cualquiera de las ramas y diferencias de valores, sin ocultarlas mediante un INNER JOIN.
+
+Después del checkpoint de Iceberg, el consumo RAW y el refresco de la vista, ejecutar el script con el inicio UTC de la ventana generada en la prueba actual. El comando validado para la ventana histórica del 29/11 fue:
+
+```powershell
+python .\app\query_integrated.py "2026-11-29T20:52:00Z"
+```
+
+En una ejecución nueva sustituir la fecha por la ventana cerrada correspondiente; no esperar que la ventana histórica exista en un entorno vacío.
+
+**Resultados verificados — 2026-11-29 20:52:00 a 20:53:00 UTC:**
+
+| Tipo | Cantidad Iceberg / PostgreSQL | Total (ARS) Iceberg / PostgreSQL | Promedio (ARS) Iceberg / PostgreSQL |
+|---|---:|---:|---:|
+| PURCHASE | 3 / 3 | 600 / 600 | 200 / 200 |
+| REFUND | 2 / 2 | 200 / 200 | 100 / 100 |
+
+Dos filas comparadas, consistencia entre ramas `OK`. La ventana incluye cinco eventos (tres PURCHASE de 100, 200 y 300; dos REFUND de 50 y 150). El sexto evento, PURCHASE de 10 a las 20:53:20 UTC, pertenece a otra ventana y se utilizó para avanzar el watermark. La prueba de consistencia se realizó antes de los eventos auxiliares de recuperación y distribución.
+
+### Variante AWS — Terraform Redshift Serverless e IAM
+
+Se incorporó `modules/redshift/` al entorno `environments/dev/`, con variables, recursos, rol IAM y outputs condicionales. Se conserva la variante AWS de Flink y Glue de la Pre-entrega 05.
+
+| Configuración | Valor |
+|---|---|
+| Activación | `enable_redshift=false` por defecto y condicionada a `enable_streaming` |
+| Namespace / base | Base `analytics` |
+| Administración | Usuario `redshiftadmin`, `manage_admin_password=true` |
+| Workgroup | Capacidad base configurada de 8 RPU |
+| Red | Dos subredes privadas existentes, `publicly_accessible=false`, `enhanced_vpc_routing=false` |
+| Security group | Entrada TCP 5439 desde el CIDR de la VPC; salida HTTPS 443 |
+| IAM | Trust para Redshift y Redshift Serverless; permisos de lectura de Kinesis y Glue |
+| Outputs | Condicionales a la activación del módulo |
+
+La política incluye `kinesis:DescribeStream`, `DescribeStreamSummary`, `GetRecords`, `GetShardIterator` y `ListShards`, además de `ListStreams` con `Resource="*"`. Los permisos de Glue se restringen al catálogo, base Lakehouse y tablas correspondientes. Se contempla `kms:Decrypt` opcional según la configuración; el stream existente utiliza `alias/aws/kinesis`. Los ARN y la cuenta se resuelven dinámicamente.
+
+Desde la raíz, con el paquete AWS de Flink reconstruido si la configuración requiere leer su hash (ver Pre-entrega 05), se ejecutó:
+
+```powershell
+terraform -chdir=environments/dev init -backend=false -input=false
+terraform -chdir=environments/dev validate
+```
+
+Resultado: provider AWS 6.68.0 y `Success! The configuration is valid.` Validación estática con `-backend=false`, sin `plan` ni `apply` en AWS; Redshift no se desplegó para evitar costos.
+
+Para una futura migración a AWS, validar requisitos de AZ, IP disponibles y conectividad de Redshift hacia Kinesis; completar y revisar permisos de S3, KMS y Lake Formation cuando correspondan. La configuración histórica del backend S3 conserva `dynamodb_table` para el bloqueo del estado; esta opción está deprecada. Se deja pendiente una migración controlada a `use_lockfile`, con revisión de permisos y compatibilidad, sin alterar el backend remoto durante la 06. La capacidad base de 8 RPU es un parámetro de diseño y no una estimación de costo: antes de habilitar Redshift deben evaluarse cargos por cómputo, almacenamiento y servicios asociados, además de confirmar los requisitos de red para las dos subredes privadas configuradas.
+
+### Seguridad, operación y control de costos
+
+- Mantener `.env`, tokens, contraseñas, estados/planes Terraform, dumps, backups y artefactos compilados fuera del control de versiones. Verificar `.gitignore`, staging y capturas antes de publicar. No documentar valores reales de credenciales.
+- Las credenciales ficticias de AWS y las conexiones sin SSL corresponden exclusivamente al laboratorio local. Los servicios del host utilizan direcciones de loopback; no exponerlos a una red pública.
+- Los roles PostgreSQL separan administración, ingesta, catálogo, refresco y lectura. La inicialización con credenciales nuevas se validó aisladamente; no modifica automáticamente un volumen existente.
+- No se crearon recursos AWS reales en las pruebas de la 06. Revisar Billing de manera independiente para los recursos conservados de entregas anteriores; no se afirma costo AWS cero.
+- Para una pausa del entorno original, utilizar `docker compose stop`. Si se necesita reanudar esas mismas instancias, `docker compose start` evita la recreación; no asume la configuración nueva ni recupera automáticamente el job Flink. Revisar estado del catálogo, S3 y checkpoints antes de reenviar eventos.
+- No ejecutar `docker compose down -v`, `docker system prune` ni `terraform destroy` sobre el entorno conservado. Las pruebas aisladas usan contenedores y volúmenes independientes.
+
+### Limitaciones y evolución hacia el Proyecto Final
+
+- Consumo caliente manual por lotes de hasta 100 registros por shard; queda pendiente su operación continua como servicio y la validación de la red interna de Docker.
+- Los eventos inválidos interrumpen el procesamiento del lote. La tabla de rechazados aún no está conectada al flujo. Quedan pendientes manejo de errores, trazabilidad de conflictos de contenido y validación más exhaustiva del contrato.
+- La política de UUID en PostgreSQL conserva la primera aparición. Para el Proyecto Final, evaluar deduplicación en Flink/Iceberg, consumidores concurrentes y resharding. La prueba de UUID se ejecutó con registros sintéticos mediante un bloque temporal, y los tests unitarios del productor cubren principalmente el contrato original; ampliar la cobertura automatizada del contrato Lakehouse.
+- Los checkpoints de Flink no eran externamente accesibles; queda por validar su recuperación desde estado persistido y el rendimiento sostenido. La fuente `TRIM_HORIZON` y el sink append-only pueden reprocesar datos si se reinicia el job sin estado.
+- El lag y freshness corresponden a una ejecución manual diferida, no a un SLA. Las consultas de monitoreo ejecutadas se recuperaron de las evidencias 28 y 29. RAW y MV coincidieron durante el control de seis filas; tras las pruebas auxiliares, RAW llegó a nueve y no se verificó un refresco posterior. El refresco no es un servicio administrado.
+- La imagen `latest` de LocalStack no fija una versión inmutable.
+- Queda pendiente la ejecución completa desde un clon limpio con volúmenes nuevos. La inicialización automática de PostgreSQL y las autenticaciones se validaron de forma aislada; el entorno original se conservó sin reiniciarlo con la nueva configuración.
+- La variante Redshift es exclusivamente Terraform validado estáticamente. Para un futuro despliegue, comprobar conectividad y requisitos de red, crear los esquemas externos y las vistas de streaming, y medir rendimiento y costos.
+
+### Evidencias de la Pre-entrega 06
+
+Índice de las 44 capturas de la ejecución local y de las validaciones aisladas, numeradas hasta 43 (04a y 04b son archivos distintos). La ubicación prevista para los enlaces relativos es `evidencias/preentrega-06/`; verificar la presencia física, nombres y ausencia de secretos antes de publicar.
+
+| ID | Evidencia |
+|---|---|
+| 01 | [01_entorno_local_integrado.png](evidencias/preentrega-06/01_entorno_local_integrado.png) |
+| 02 | [02_terraform_plan_localstack.png](evidencias/preentrega-06/02_terraform_plan_localstack.png) |
+| 03 | [03_terraform_apply_localstack.png](evidencias/preentrega-06/03_terraform_apply_localstack.png) |
+| 04a | [04a_s3_versionado.png](evidencias/preentrega-06/04a_s3_versionado.png) |
+| 04b | [04b_kinesis_activo_dos_shards.png](evidencias/preentrega-06/04b_kinesis_activo_dos_shards.png) |
+| 05 | [05_postgresql_esquema_analytics_tablas.png](evidencias/preentrega-06/05_postgresql_esquema_analytics_tablas.png) |
+| 06 | [06_postgresql_roles_minimo_privilegio.png](evidencias/preentrega-06/06_postgresql_roles_minimo_privilegio.png) |
+| 07 | [07_consumidor_permisos_efectivos.png](evidencias/preentrega-06/07_consumidor_permisos_efectivos.png) |
+| 08 | [08_duckdb_permisos_efectivos.png](evidencias/preentrega-06/08_duckdb_permisos_efectivos.png) |
+| 09 | [09_flink_permisos_efectivos.png](evidencias/preentrega-06/09_flink_permisos_efectivos.png) |
+| 10 | [10_refresh_permisos_efectivos.png](evidencias/preentrega-06/10_refresh_permisos_efectivos.png) |
+| 11 | [11_consumidor_conexion_postgresql.png](evidencias/preentrega-06/11_consumidor_conexion_postgresql.png) |
+| 12 | [12_refresh_conexion_postgresql.png](evidencias/preentrega-06/12_refresh_conexion_postgresql.png) |
+| 13 | [13_duckdb_conexion_postgresql.png](evidencias/preentrega-06/13_duckdb_conexion_postgresql.png) |
+| 14 | [14_flink_job_running.png](evidencias/preentrega-06/14_flink_job_running.png) |
+| 15 | [15_productor_eventos_kinesis.png](evidencias/preentrega-06/15_productor_eventos_kinesis.png) |
+| 16 | [16_flink_checkpoints_completados.png](evidencias/preentrega-06/16_flink_checkpoints_completados.png) |
+| 17 | [17_iceberg_datos_y_metadatos_localstack.png](evidencias/preentrega-06/17_iceberg_datos_y_metadatos_localstack.png) |
+| 18 | [18_jdbc_catalog_postgresql.png](evidencias/preentrega-06/18_jdbc_catalog_postgresql.png) |
+| 19 | [19_duckdb_consulta_iceberg_local.png](evidencias/preentrega-06/19_duckdb_consulta_iceberg_local.png) |
+| 20 | [20_consumidor_kinesis_postgresql.png](evidencias/preentrega-06/20_consumidor_kinesis_postgresql.png) |
+| 21 | [21_postgresql_eventos_raw.png](evidencias/preentrega-06/21_postgresql_eventos_raw.png) |
+| 22 | [22_postgresql_checkpoints_persistidos.png](evidencias/preentrega-06/22_postgresql_checkpoints_persistidos.png) |
+| 23 | [23_consumidor_reanudacion_checkpoint.png](evidencias/preentrega-06/23_consumidor_reanudacion_checkpoint.png) |
+| 24 | [24_consumidor_idempotencia_replay.png](evidencias/preentrega-06/24_consumidor_idempotencia_replay.png) |
+| 25 | [25_postgresql_refresh_vista_materializada.png](evidencias/preentrega-06/25_postgresql_refresh_vista_materializada.png) |
+| 26 | [26_postgresql_vista_materializada_conversiones.png](evidencias/preentrega-06/26_postgresql_vista_materializada_conversiones.png) |
+| 27 | [27_postgresql_refresh_periodico.png](evidencias/preentrega-06/27_postgresql_refresh_periodico.png) |
+| 28 | [28_postgresql_monitoreo_lag.png](evidencias/preentrega-06/28_postgresql_monitoreo_lag.png) |
+| 29 | [29_postgresql_monitoreo_freshness.png](evidencias/preentrega-06/29_postgresql_monitoreo_freshness.png) |
+| 30 | [30_duckdb_join_postgresql_iceberg.png](evidencias/preentrega-06/30_duckdb_join_postgresql_iceberg.png) |
+| 31 | [31_postgresql_fallo_rollback_recuperacion.png](evidencias/preentrega-06/31_postgresql_fallo_rollback_recuperacion.png) |
+| 32 | [32_productor_eventos_ambos_shards.png](evidencias/preentrega-06/32_productor_eventos_ambos_shards.png) |
+| 33 | [33_consumidor_procesamiento_ambos_shards.png](evidencias/preentrega-06/33_consumidor_procesamiento_ambos_shards.png) |
+| 34 | [34_postgresql_checkpoints_ambos_shards.png](evidencias/preentrega-06/34_postgresql_checkpoints_ambos_shards.png) |
+| 35 | [35_consumidor_idempotencia_ambos_shards.png](evidencias/preentrega-06/35_consumidor_idempotencia_ambos_shards.png) |
+| 36 | [36_terraform_validate_redshift_serverless.png](evidencias/preentrega-06/36_terraform_validate_redshift_serverless.png) |
+| 37 | [37_sql_consolidado_ejecucion_desde_cero.png](evidencias/preentrega-06/37_sql_consolidado_ejecucion_desde_cero.png) |
+| 38 | [38_sql_consolidado_objetos_reconstruidos.png](evidencias/preentrega-06/38_sql_consolidado_objetos_reconstruidos.png) |
+| 39 | [39_sql_consolidado_reejecucion_correcta.png](evidencias/preentrega-06/39_sql_consolidado_reejecucion_correcta.png) |
+| 40 | [40_postgresql_inicializacion_automatica.png](evidencias/preentrega-06/40_postgresql_inicializacion_automatica.png) |
+| 41 | [41_postgresql_autenticacion_usuarios_servicio.png](evidencias/preentrega-06/41_postgresql_autenticacion_usuarios_servicio.png) |
+| 42 | [42_tests_regresion_productor_flink.png](evidencias/preentrega-06/42_tests_regresion_productor_flink.png) |
+| 43 | [43_postgresql_idempotencia_uuid_repetidos.png](evidencias/preentrega-06/43_postgresql_idempotencia_uuid_repetidos.png) |
+
+### Resultado de la Pre-entrega 06
+
+Se verificó la arquitectura local **Python/Boto3 → Kinesis LocalStack → Flink/Iceberg + PostgreSQL → DuckDB**, con persistencia histórica y caliente, permisos diferenciados, checkpoints por shard, idempotencia y recuperación transaccional del consumidor. La consulta integrada confirmó la consistencia de cantidades, importes y promedios en la ventana cerrada de prueba. Se validó la inicialización aislada de PostgreSQL, el SQL consolidado y los tests de regresión e idempotencia por UUID. El módulo Redshift Serverless e IAM se incorporó al código Terraform de AWS y superó `terraform validate`, sin despliegue real.
+
+El informe técnico de esta etapa se entrega por separado con el nombre solicitado `CheckPoint_Redshift_Apellido_Nombre.pdf` y complementa este README.

@@ -86,13 +86,36 @@ flink/target-experiment/
 flink/application-pre*.zip
 
 # ============================================================
-# PRE-ENTREGA 05 - LAKEHOUSE LOCAL
+# ENTORNO LOCAL - DOCKER COMPOSE / LOCALSTACK
 # ============================================================
 
-# Credenciales y variables de entorno locales.
+# Variables de entorno y credenciales locales.
+# Incluye el token de autenticacion de LocalStack.
+# Nunca deben versionarse en Git.
 .env
 .env.*
 !.env.example
 
+# ============================================================
+# PRE-ENTREGA 05 - LAKEHOUSE LOCAL
+# ============================================================
+
 # Artefactos Maven de la aplicacion local.
 app/target/
+
+# ============================================================
+# RESPALDOS Y ARCHIVOS TEMPORALES
+# ============================================================
+
+# Respaldos de PostgreSQL y archivos de seguridad.
+*.dump
+*.bak
+*.backup
+
+# Archivos de claves privadas.
+*.pem
+*.key
+
+# Respaldos locales del proyecto.
+backup-*/
+README-backup-*.md

@@ -1,0 +1,9 @@
+# ============================================================
+# NORMALIZACION DE FINALES DE LINEA
+# ============================================================
+
+# Mantener finales LF en scripts Shell para garantizar
+# su compatibilidad con contenedores Linux, incluso cuando
+# el repositorio se clona desde Windows.
+
+*.sh text eol=lf

@@ -25,3 +25,36 @@ variable "vpc_cidr" {
   type        = string
   default     = "10.0.0.0/16"
 }
+
+
+# ============================================================
+# CONFIGURACION REDSHIFT SERVERLESS
+# PRE-ENTREGA 06 - DATA ENGINEERING
+# ============================================================
+
+# Redshift permanece deshabilitado por defecto
+# para evitar despliegues y costos accidentales.
+
+variable "enable_redshift" {
+  description = "Habilitar Amazon Redshift Serverless"
+  type        = bool
+  default     = false
+}
+
+variable "redshift_base_capacity" {
+  description = "Capacidad base de Redshift Serverless en RPU"
+  type        = number
+  default     = 8
+}
+
+variable "redshift_db_name" {
+  description = "Nombre de la base de datos analitica"
+  type        = string
+  default     = "analytics"
+}
+
+variable "redshift_admin_username" {
+  description = "Usuario administrador de Redshift"
+  type        = string
+  default     = "redshiftadmin"
+}

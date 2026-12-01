@@ -209,3 +209,45 @@ module "lakehouse" {
   data_bucket_name = module.storage.data_bucket_name
 
 }
+
+
+# ============================================================
+# MODULO REDSHIFT SERVERLESS
+# PRE-ENTREGA 06 - DATA ENGINEERING
+# ============================================================
+
+# Infraestructura preparada para una futura migracion a AWS.
+#
+# Redshift solo puede habilitarse cuando el modulo
+# de streaming tambien se encuentra habilitado.
+#
+# Durante esta entrega no se despliega el servicio.
+
+module "redshift" {
+
+  count  = var.enable_redshift && var.enable_streaming ? 1 : 0
+  source = "../../modules/redshift"
+
+  # Configuracion general.
+  environment    = var.environment
+  aws_region     = var.aws_region
+  aws_account_id = data.aws_caller_identity.current.account_id
+
+  # Infraestructura de red existente.
+  vpc_id             = module.network.vpc_id
+  vpc_cidr           = var.vpc_cidr
+  private_subnet_ids = module.network.private_subnet_ids
+
+  # Integracion con Kinesis.
+  kinesis_stream_arn = module.kinesis[0].stream_arn
+
+  # Integracion con Glue Data Catalog.
+  glue_database_name = module.lakehouse.database_name
+  glue_database_arn  = module.lakehouse.database_arn
+
+  # Configuracion Redshift Serverless.
+  redshift_base_capacity  = var.redshift_base_capacity
+  redshift_db_name        = var.redshift_db_name
+  redshift_admin_username = var.redshift_admin_username
+
+}

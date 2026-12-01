@@ -1,2 +1,4 @@
 boto3==1.43.114
 botocore[crt]==1.43.114
+psycopg[binary]==3.3.9
+python-dotenv==1.2.4
