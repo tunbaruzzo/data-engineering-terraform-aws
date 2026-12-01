@@ -20,7 +20,7 @@ resource "aws_kinesis_stream" "ingestion" {
 
   # Cifrado de los datos almacenados en el stream.
   encryption_type = "KMS"
-  kms_key_id       = "alias/aws/kinesis"
+  kms_key_id      = "alias/aws/kinesis"
 
   # Tiempo de retencion de los registros: 24 horas.
   retention_period = 24

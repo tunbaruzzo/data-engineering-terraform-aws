@@ -4,12 +4,12 @@
 
 # Detecta cuando se supera la capacidad de escritura.
 resource "aws_cloudwatch_metric_alarm" "write_throughput_exceeded" {
-  alarm_name          = "data-engineering-${var.environment}-kinesis-write-exceeded"
-  alarm_description   = "Detecta intentos de escritura que superan la capacidad provisionada de Kinesis."
+  alarm_name        = "data-engineering-${var.environment}-kinesis-write-exceeded"
+  alarm_description = "Detecta intentos de escritura que superan la capacidad provisionada de Kinesis."
 
-  namespace           = "AWS/Kinesis"
-  metric_name         = "WriteProvisionedThroughputExceeded"
-  statistic           = "Sum"
+  namespace   = "AWS/Kinesis"
+  metric_name = "WriteProvisionedThroughputExceeded"
+  statistic   = "Sum"
 
   period              = 60
   evaluation_periods  = 1
@@ -31,12 +31,12 @@ resource "aws_cloudwatch_metric_alarm" "write_throughput_exceeded" {
 
 # Detecta cuando se supera la capacidad de lectura.
 resource "aws_cloudwatch_metric_alarm" "read_throughput_exceeded" {
-  alarm_name          = "data-engineering-${var.environment}-kinesis-read-exceeded"
-  alarm_description   = "Detecta intentos de lectura que superan la capacidad provisionada de Kinesis."
+  alarm_name        = "data-engineering-${var.environment}-kinesis-read-exceeded"
+  alarm_description = "Detecta intentos de lectura que superan la capacidad provisionada de Kinesis."
 
-  namespace           = "AWS/Kinesis"
-  metric_name         = "ReadProvisionedThroughputExceeded"
-  statistic           = "Sum"
+  namespace   = "AWS/Kinesis"
+  metric_name = "ReadProvisionedThroughputExceeded"
+  statistic   = "Sum"
 
   period              = 60
   evaluation_periods  = 1

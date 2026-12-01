@@ -61,10 +61,10 @@ data "aws_iam_policy_document" "firehose_permissions" {
     effect = "Allow"
 
     actions = [
-        "s3:PutObject",
-        "s3:GetObject",
-        "s3:AbortMultipartUpload",
-        "s3:ListMultipartUploadParts"
+      "s3:PutObject",
+      "s3:GetObject",
+      "s3:AbortMultipartUpload",
+      "s3:ListMultipartUploadParts"
     ]
 
     resources = [

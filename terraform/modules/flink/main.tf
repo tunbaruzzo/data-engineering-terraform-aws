@@ -92,7 +92,7 @@ resource "aws_kinesisanalyticsv2_application" "flink" {
         property_group_id = "LakehouseConfig"
 
         property_map = {
-          "catalog.database" = "lakehouse_db"
+          "catalog.database"  = "lakehouse_db"
           "catalog.warehouse" = "s3://${var.data_bucket_name}/lakehouse/"
           "aws.region"        = var.aws_region
         }
