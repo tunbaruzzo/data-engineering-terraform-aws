@@ -14,6 +14,15 @@ from dotenv import load_dotenv
 
 import json
 
+# Resolver la ubicacion del productor desde la raiz del proyecto.
+import sys
+from pathlib import Path
+
+sys.path.insert(
+    0,
+    str(Path(__file__).resolve().parents[1] / "producer")
+)
+
 from producer_flink import validate_event
 
 from datetime import datetime

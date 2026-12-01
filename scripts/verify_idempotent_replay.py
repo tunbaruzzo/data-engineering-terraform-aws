@@ -4,6 +4,32 @@
 # PRUEBA DE REPROCESAMIENTO IDEMPOTENTE
 # ============================================================
 
+import sys
+
+from pathlib import Path
+
+
+# ============================================================
+# RESOLUCION DE MODULOS DEL PROYECTO
+# ============================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+sys.path.insert(
+    0,
+    str(PROJECT_ROOT / "producer")
+)
+
+sys.path.insert(
+    0,
+    str(PROJECT_ROOT / "ingest-consumer")
+)
+
+
+# ============================================================
+# IMPORTACION DE COMPONENTES DEL PIPELINE
+# ============================================================
+
 from consumer_kinesis_postgres import (
     KINESIS_STREAM,
     create_kinesis_client,

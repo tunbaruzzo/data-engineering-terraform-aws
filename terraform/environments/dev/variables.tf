@@ -58,3 +58,13 @@ variable "redshift_admin_username" {
   type        = string
   default     = "redshiftadmin"
 }
+
+# ============================================================
+# ARTEFACTO DE APACHE FLINK
+# ============================================================
+
+variable "flink_artifact_path" {
+  description = "Ruta local del artefacto compilado de Apache Flink"
+  type        = string
+  nullable    = false
+}

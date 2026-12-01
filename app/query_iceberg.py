@@ -4,6 +4,7 @@
 # ============================================================
 
 import sys
+from pathlib import Path
 import duckdb
 
 
@@ -57,16 +58,11 @@ print("Metadata:", metadata_location)
 
 print("\nResultados de la consulta:\n")
 
-con.sql("""
-    SELECT
-        window_start,
-        window_end,
-        event_type,
-        transaction_count,
-        total_amount,
-        average_amount
-    FROM iceberg_scan(?)
-    ORDER BY window_start, event_type
-""", params=[metadata_location]).show()
+con.sql(
+    (Path(__file__).resolve().parents[1]
+     / "sql" / "validation" / "iceberg_metrics.sql")
+    .read_text(encoding="utf-8"),
+    params=[metadata_location]
+).show()
 
 con.close()

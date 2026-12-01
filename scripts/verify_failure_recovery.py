@@ -5,7 +5,32 @@
 # ============================================================
 
 import json
+import sys
 import time
+
+from pathlib import Path
+
+
+# ============================================================
+# RESOLUCION DE MODULOS DEL PROYECTO
+# ============================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+sys.path.insert(
+    0,
+    str(PROJECT_ROOT / "producer")
+)
+
+sys.path.insert(
+    0,
+    str(PROJECT_ROOT / "ingest-consumer")
+)
+
+
+# ============================================================
+# IMPORTACION DE COMPONENTES DEL PIPELINE
+# ============================================================
 
 from producer_flink import generate_event, validate_event
 

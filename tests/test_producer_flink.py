@@ -12,9 +12,9 @@ from datetime import datetime
 from pathlib import Path
 
 
-# Permitir importar el productor desde scripts/.
+# Permitir importar el productor desde producer/.
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT / "producer"))
 
 from producer_flink import generate_event, validate_event
 

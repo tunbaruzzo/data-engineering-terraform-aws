@@ -102,6 +102,7 @@ flink/application-pre*.zip
 
 # Artefactos Maven de la aplicacion local.
 app/target/
+flink-app/target/
 
 # ============================================================
 # RESPALDOS Y ARCHIVOS TEMPORALES
@@ -119,3 +120,16 @@ app/target/
 # Respaldos locales del proyecto.
 backup-*/
 README-backup-*.md
+
+# ============================================================
+# CAPSTONE - ARTEFACTOS DEL CODIGO HISTORICO
+# ============================================================
+
+# Compilaciones Maven de PyFlink historico.
+legacy/flink/target/
+legacy/flink/target-experiment/
+
+# Paquetes generados para despliegues anteriores.
+legacy/flink/package/
+legacy/flink/application.zip
+legacy/flink/application-pre*.zip

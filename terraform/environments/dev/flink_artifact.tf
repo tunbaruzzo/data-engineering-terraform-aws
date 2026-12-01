@@ -1,15 +1,15 @@
+
 # ============================================================
 # ARTEFACTO S3 - APACHE FLINK
-# PRE-ENTREGA 05 - EXPERIMENTO ICEBERG / HADOOP
+# DATA ENGINEERING - CAPSTONE
 # ============================================================
 
-# Publica el paquete de Flink en el bucket S3 de DEV.
+# Publica el artefacto de Flink en el bucket S3 de DEV.
 #
-# ZIP experimental validado:
-# - main.py
-# - lib/pyflink-dependencies.jar
+# La ubicacion local del artefacto se proporciona mediante
+# una variable de Terraform.
 #
-# La publicacion se realizara mediante Terraform.
+# La publicacion se realiza mediante Terraform.
 
 resource "aws_s3_object" "flink_application" {
 
@@ -19,11 +19,11 @@ resource "aws_s3_object" "flink_application" {
   # Mantener la ubicacion del artefacto en S3.
   key = "artifacts/flink/application.zip"
 
-  # Paquete definitivo de Flink con integracion Apache Iceberg.
-  source = "${path.module}/../../flink/application-pre05.zip"
+  # Ruta local del artefacto proporcionada externamente.
+  source = var.flink_artifact_path
 
-  # Detectar cambios en el paquete para actualizar el artefacto.
-  source_hash = filemd5("${path.module}/../../flink/application-pre05.zip")
+  # Detectar cambios en el paquete.
+  source_hash = filemd5(var.flink_artifact_path)
 
   # Tipo de archivo.
   content_type = "application/zip"
