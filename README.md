@@ -135,6 +135,58 @@ en los roles de PostgreSQL.
 La validación de Terraform no implica el despliegue
 de recursos en AWS.
 
+## Configuración del backend Terraform
+
+### Entorno local
+
+El laboratorio utiliza un bucket S3 independiente para
+almacenar el estado remoto, creado mediante
+`terraform/bootstrap/local/`.
+
+La configuración del backend se externaliza en
+`terraform/environments/local/backend.local.hcl`.
+
+Se utiliza bloqueo nativo S3 mediante `use_lockfile`.
+
+El comando previsto de inicialización, una vez ejecutado
+el bootstrap local, es:
+
+```powershell
+tflocal -chdir=terraform/environments/local init -backend-config=backend.local.hcl
+```
+
+Terraform se ejecuta desde el host mediante tflocal,
+con credenciales ficticias y endpoints de LocalStack.
+
+El endpoint configurable del provider está restringido
+a la interfaz loopback 127.0.0.1. Los endpoints explícitos
+del provider y los overrides de tflocal deben apuntar
+al mismo laboratorio.
+
+### Entorno AWS
+
+El backend AWS utiliza configuración parcial para evitar
+incorporar identificadores de cuenta fijos al código.
+
+La plantilla `terraform/environments/dev/backend.dev.hcl.example`
+debe copiarse como `backend.dev.hcl` y completarse con
+el nombre del bucket obtenido del bootstrap y la región
+correspondiente.
+
+Para una futura inicialización autorizada en AWS:
+
+```powershell
+terraform -chdir=terraform/environments/dev init -backend-config=backend.dev.hcl -input=false
+```
+
+Se conserva el bloqueo histórico mediante DynamoDB,
+aunque este mecanismo se encuentra deprecado.
+Su migración a bloqueo nativo S3 queda fuera del
+alcance del despliegue actual.
+
+El Capstone no contempla operaciones de despliegue
+contra AWS real ni migraciones de estados históricos.
+
 ## Estado de implementación
 
 Los componentes provenientes de las pre-entregas

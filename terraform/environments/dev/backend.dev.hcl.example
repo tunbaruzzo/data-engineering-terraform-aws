@@ -1,0 +1,5 @@
+# Plantilla sin credenciales para el backend AWS existente.
+# Reemplazar los placeholders por los valores del bootstrap AWS.
+# No utilizar esta plantilla para el laboratorio LocalStack.
+bucket = "<terraform_state_bucket>"
+region = "<aws_region>"
