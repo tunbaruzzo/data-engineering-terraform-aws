@@ -41,11 +41,12 @@ module "identity" {
 module "kinesis" {
   source = "../../modules/kinesis"
 
-  environment        = var.environment
-  stream_name        = var.stream_name
-  shard_count        = var.shard_count
-  retention_hours    = var.retention_hours
-  enable_kinesis_kms = false
-  data_bucket_arn    = module.storage.data_bucket_arn
-  data_prefix        = module.storage.data_prefix
+  environment               = var.environment
+  stream_name               = var.stream_name
+  shard_count               = var.shard_count
+  retention_hours           = var.retention_hours
+  enable_kinesis_kms        = false
+  data_bucket_arn           = module.storage.data_bucket_arn
+  data_prefix               = module.storage.data_prefix
+  firehose_hive_date_prefix = false
 }

@@ -68,3 +68,13 @@ variable "kinesis_kms_key_id" {
   default     = "alias/aws/kinesis"
   nullable    = false
 }
+
+# Organizacion temporal del prefijo de ingesta de Firehose.
+# AWS utiliza formato Hive; LocalStack utiliza su ruta nativa.
+
+variable "firehose_hive_date_prefix" {
+  description = "Habilitar prefijos temporales estilo Hive en Firehose"
+  type        = bool
+  default     = true
+  nullable    = false
+}

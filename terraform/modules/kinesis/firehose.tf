@@ -18,8 +18,8 @@ resource "aws_kinesis_firehose_delivery_stream" "ingestion" {
     role_arn   = aws_iam_role.firehose.arn
     bucket_arn = var.data_bucket_arn
 
-    # Organizacion por fecha de entrega.
-    prefix = "${trim(var.data_prefix, "/")}/ingesta/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/"
+    # Organizacion por fecha de entrega segun el entorno.
+    prefix = var.firehose_hive_date_prefix ? "${trim(var.data_prefix, "/")}/ingesta/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/" : "${trim(var.data_prefix, "/")}/ingesta/"
 
     # Ruta para los registros que Firehose no logra entregar.
     error_output_prefix = "${trim(var.data_prefix, "/")}/errores/!{firehose:error-output-type}/year=!{timestamp:yyyy}/month=!{timestamp:MM}/day=!{timestamp:dd}/"
