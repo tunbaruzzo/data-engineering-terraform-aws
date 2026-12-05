@@ -1,9 +1,13 @@
 # ============================================================
-# DATA ENGINEERING - LABORATORIO LAKEHOUSE LOCAL
-# PRE-ENTREGA 05
+# DATA ENGINEERING - CAPSTONE REALTIME
+# PROYECTO FINAL - LABORATORIO LOCAL AISLADO
 # ============================================================
+# Los puertos publicados se pueden configurar desde el host.
+# Los puertos internos y los nombres de servicios no cambian.
+# Usar un nombre de proyecto nuevo para cada reconstruccion
+# integral; no reutilizar volumenes de laboratorios historicos.
 
-name: data-engineering-pre05
+name: ${COMPOSE_PROJECT_NAME:-data-engineering-capstone-realtime}
 
 services:
 
@@ -12,31 +16,40 @@ services:
   # ==========================================================
 
   localstack:
-    image: localstack/localstack:latest
+    # Imagen local verificada: LocalStack 2026.10.8.
+    image: localstack/localstack@sha256:be800da7b2f20deeebb1a4fef113ff4fc7fa28871cac4de5036a1ac69e22b6dc
 
     ports:
-      - "127.0.0.1:4566:4566"
+      - "127.0.0.1:${LOCALSTACK_PORT:-4566}:4566"
 
     environment:
       LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:?Token requerido}
-      SERVICES: s3,kinesis,iam,sts
+      # Firehose local usa KCL y DynamoDB para gestionar leases de shards.
+      SERVICES: s3,kinesis,iam,sts,ec2,firehose,cloudwatch,logs,dynamodb
+      # No se necesitan AMI para probar VPC, subredes y rutas.
+      EC2_DOWNLOAD_DEFAULT_IMAGES: "0"
       DEBUG: "0"
-      PERSISTENCE: "1"
+      # Hobby no incluye la persistencia por snapshots.
+      # No asumir que reutilizar el volumen equivale a un entorno limpio.
+      PERSISTENCE: "0"
 
     volumes:
+      # Volumen aislado por proyecto Compose. La reconstruccion integral
+      # debe comenzar con almacenamiento nuevo, sin borrar el historico.
       - localstack_data:/var/lib/localstack
 
-    restart: unless-stopped
+    # Evitar iniciar automaticamente un laboratorio parcial tras un reinicio.
+    restart: "no"
 
   # ==========================================================
-  # POSTGRESQL - CATALOGO JDBC DE ICEBERG
+  # POSTGRESQL - CATALOGO JDBC DE ICEBERG Y RAMA ANALITICA
   # ==========================================================
 
   postgres:
     image: postgres:16-alpine
 
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
 
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
@@ -47,19 +60,23 @@ services:
       MV_REFRESH_DB_PASSWORD: ${MV_REFRESH_DB_PASSWORD:?Password refresh requerido}
       DUCKDB_DB_PASSWORD: ${DUCKDB_DB_PASSWORD:?Password DuckDB requerido}
 
-
     volumes:
+      # Persistente durante el ciclo de vida de este proyecto Compose.
+      # No reutilizar un catalogo JDBC ni checkpoints de otro laboratorio.
       - postgres_data:/var/lib/postgresql/data
       - ./sql/preentrega06.sql:/docker-entrypoint-initdb.d/01_preentrega06.sql:ro
       - ./sql/postgres/99_set_passwords.sh:/docker-entrypoint-initdb.d/99_set_passwords.sh:ro
 
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d lakehouse"]
+      # Usar TCP para no confundir el servidor temporal de inicializacion
+      # con el servidor definitivo. pg_isready no verifica todo el esquema.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
       timeout: 5s
       retries: 5
 
-    restart: unless-stopped
+    # El volumen permanece; el inicio del laboratorio es explicito.
+    restart: "no"
 
   # ==========================================================
   # APACHE FLINK - JOBMANAGER
@@ -71,9 +88,10 @@ services:
     command: jobmanager
 
     ports:
-      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:${FLINK_UI_PORT:-8081}:8081"
 
     environment:
+      # Credenciales ficticias, exclusivas del entorno emulado.
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
       AWS_REGION: us-east-1
@@ -86,8 +104,10 @@ services:
         parallelism.default: 1
 
     depends_on:
-      - localstack
-      - postgres
+      localstack:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
 
   # ==========================================================
   # APACHE FLINK - TASKMANAGER
@@ -99,6 +119,7 @@ services:
     command: taskmanager
 
     environment:
+      # Credenciales ficticias, exclusivas del entorno emulado.
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
       AWS_REGION: us-east-1
@@ -115,9 +136,11 @@ services:
       - jobmanager
 
 # ============================================================
-# VOLUMENES PERSISTENTES
+# VOLUMENES AISLADOS POR PROYECTO COMPOSE
 # ============================================================
 
 volumes:
+  # Almacenamiento de LocalStack, sin garantia de durabilidad de AWS.
   localstack_data:
+  # Datos PostgreSQL persistentes dentro del proyecto correspondiente.
   postgres_data:
