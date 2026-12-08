@@ -94,7 +94,10 @@ services:
       - flink_checkpoints:/opt/flink/checkpoints
 
   jobmanager:
-    image: flink:1.20.5-scala_2.12-java11
+    # Imagen oficial + driver JDBC PostgreSQL en /opt/flink/lib (ver docker/flink/Dockerfile).
+    image: data-engineering-capstone-flink:1.20.5-pg42.7.8
+    build:
+      context: ./docker/flink
 
     command: jobmanager
 
@@ -118,6 +121,15 @@ services:
       FLINK_CATALOG_JDBC_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_DB:?POSTGRES_DB es obligatorio}"
       FLINK_PARALLELISM: ${FLINK_PARALLELISM:-1}
       FLINK_SINK_PARALLELISM: ${FLINK_SINK_PARALLELISM:-1}
+      # Event time, deduplicacion y cuarentena (1.6). Vacio = valor por defecto de JobSettings.
+      FLINK_WINDOW_SECONDS: ${FLINK_WINDOW_SECONDS:-}
+      FLINK_WATERMARK_SECONDS: ${FLINK_WATERMARK_SECONDS:-}
+      FLINK_IDLENESS_SECONDS: ${FLINK_IDLENESS_SECONDS:-}
+      FLINK_ALLOWED_LATENESS_SECONDS: ${FLINK_ALLOWED_LATENESS_SECONDS:-}
+      FLINK_DEDUP_TTL_HOURS: ${FLINK_DEDUP_TTL_HOURS:-}
+      FLINK_CHECKPOINT_INTERVAL_SECONDS: ${FLINK_CHECKPOINT_INTERVAL_SECONDS:-}
+      FLINK_LATE_TABLE: ${FLINK_LATE_TABLE:-}
+      FLINK_INVALID_TABLE: ${FLINK_INVALID_TABLE:-}
 
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
@@ -125,9 +137,15 @@ services:
         execution.checkpointing.storage: filesystem
         execution.checkpointing.dir: file:///opt/flink/checkpoints
         execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
-        restart-strategy.type: fixed-delay
-        restart-strategy.fixed-delay.attempts: 3
-        restart-strategy.fixed-delay.delay: 10 s
+        # Estrategia de reinicio: unica definicion, en el JobManager (la aplica el
+        # scheduler y la lee "flink run"); el job no la sobrescribe por codigo.
+        restart-strategy.type: exponential-delay
+        restart-strategy.exponential-delay.initial-backoff: 5 s
+        restart-strategy.exponential-delay.max-backoff: 60 s
+        restart-strategy.exponential-delay.backoff-multiplier: 2.0
+        restart-strategy.exponential-delay.jitter-factor: 0.1
+        restart-strategy.exponential-delay.reset-backoff-threshold: 5 min
+        restart-strategy.exponential-delay.attempts-before-reset-backoff: 5
 
     volumes:
       - flink_checkpoints:/opt/flink/checkpoints
@@ -145,7 +163,10 @@ services:
   # ==========================================================
 
   taskmanager:
-    image: flink:1.20.5-scala_2.12-java11
+    # Misma imagen personalizada que el JobManager.
+    image: data-engineering-capstone-flink:1.20.5-pg42.7.8
+    build:
+      context: ./docker/flink
 
     command: taskmanager
 
@@ -166,6 +187,15 @@ services:
       FLINK_CATALOG_JDBC_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_DB:?POSTGRES_DB es obligatorio}"
       FLINK_PARALLELISM: ${FLINK_PARALLELISM:-1}
       FLINK_SINK_PARALLELISM: ${FLINK_SINK_PARALLELISM:-1}
+      # Event time, deduplicacion y cuarentena (1.6). Vacio = valor por defecto de JobSettings.
+      FLINK_WINDOW_SECONDS: ${FLINK_WINDOW_SECONDS:-}
+      FLINK_WATERMARK_SECONDS: ${FLINK_WATERMARK_SECONDS:-}
+      FLINK_IDLENESS_SECONDS: ${FLINK_IDLENESS_SECONDS:-}
+      FLINK_ALLOWED_LATENESS_SECONDS: ${FLINK_ALLOWED_LATENESS_SECONDS:-}
+      FLINK_DEDUP_TTL_HOURS: ${FLINK_DEDUP_TTL_HOURS:-}
+      FLINK_CHECKPOINT_INTERVAL_SECONDS: ${FLINK_CHECKPOINT_INTERVAL_SECONDS:-}
+      FLINK_LATE_TABLE: ${FLINK_LATE_TABLE:-}
+      FLINK_INVALID_TABLE: ${FLINK_INVALID_TABLE:-}
 
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
@@ -174,9 +204,6 @@ services:
         execution.checkpointing.storage: filesystem
         execution.checkpointing.dir: file:///opt/flink/checkpoints
         execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
-        restart-strategy.type: fixed-delay
-        restart-strategy.fixed-delay.attempts: 3
-        restart-strategy.fixed-delay.delay: 10 s
 
     volumes:
       - flink_checkpoints:/opt/flink/checkpoints

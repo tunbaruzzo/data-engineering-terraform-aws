@@ -1,38 +1,36 @@
 package com.dataengineering;
 
 // ============================================================
-// DATA ENGINEERING - PRE-ENTREGA 05
+// DATA ENGINEERING - CAPSTONE REALTIME
 // KINESIS -> FLINK -> ICEBERG
 // JDBC CATALOG + POSTGRESQL + LOCALSTACK
+// Base: Pre-entrega 05. Capstone 1.6: parser tolerante, watermarks por
+// shard, deduplicacion con TTL, tardios e invalidos en cuarentena Iceberg.
 // ============================================================
 
 import java.time.Duration;
-import java.time.OffsetDateTime;
 import java.util.HashMap;
 import java.util.Map;
 
 // Apache Flink
-import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.functions.AggregateFunction;
-import org.apache.flink.api.common.functions.MapFunction;
-import org.apache.flink.api.common.serialization.SimpleStringSchema;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.streaming.api.CheckpointingMode;
 import org.apache.flink.streaming.api.datastream.DataStream;
+import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.windowing.ProcessWindowFunction;
 import org.apache.flink.streaming.api.windowing.assigners.TumblingEventTimeWindows;
-import org.apache.flink.streaming.api.windowing.time.Time;
 import org.apache.flink.streaming.api.windowing.windows.TimeWindow;
 import org.apache.flink.util.Collector;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 // Kinesis
 import org.apache.flink.connector.kinesis.source.KinesisStreamsSource;
 import org.apache.flink.connector.kinesis.source.config.KinesisSourceConfigOptions;
-
-// JSON
-import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
-import org.apache.flink.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 
 // Tipos internos de Flink
 import org.apache.flink.table.data.GenericRowData;
@@ -82,11 +80,7 @@ public class LakehouseJob {
     private static final String TABLE =
             requiredEnv("FLINK_ICEBERG_TABLE");
 
-    private static final long CHECKPOINT_MS = 60000L;
-
-    private static final int WINDOW_SECONDS = 60;
-
-    private static final int WATERMARK_SECONDS = 10;
+    private static final Logger LOG = LoggerFactory.getLogger(LakehouseJob.class);
 
     // ========================================================
     // CONFIGURACION DE CREDENCIALES
@@ -176,7 +170,9 @@ public class LakehouseJob {
 
     private static void createIcebergTable(
             CatalogLoader catalogLoader,
-            TableIdentifier identifier) {
+            TableIdentifier identifier,
+            Schema schema,
+            PartitionSpec partitionSpec) {
 
         Catalog catalog = catalogLoader.loadCatalog();
 
@@ -197,8 +193,28 @@ public class LakehouseJob {
             return;
         }
 
-        // Mismo esquema utilizado en AWS.
-        Schema schema = new Schema(
+        Map<String, String> tableProperties =
+                new HashMap<>();
+
+        tableProperties.put("format-version", "2");
+
+        tableProperties.put(
+                "write.format.default",
+                "parquet"
+        );
+
+        catalog.createTable(
+                identifier,
+                schema,
+                partitionSpec,
+                tableProperties
+        );
+    }
+
+    // Mismo esquema utilizado en AWS.
+    private static Schema metricsSchema() {
+
+        return new Schema(
 
                 Types.NestedField.required(
                         1, "window_start",
@@ -230,95 +246,14 @@ public class LakehouseJob {
                         Types.DoubleType.get()
                 )
         );
-
-        // Particionado diario derivado de window_start.
-        PartitionSpec partitionSpec =
-                PartitionSpec.builderFor(schema)
-                        .day("window_start")
-                        .build();
-
-        Map<String, String> tableProperties =
-                new HashMap<>();
-
-        tableProperties.put("format-version", "2");
-
-        tableProperties.put(
-                "write.format.default",
-                "parquet"
-        );
-
-        catalog.createTable(
-                identifier,
-                schema,
-                partitionSpec,
-                tableProperties
-        );
     }
 
-    // ========================================================
-    // MODELO DE EVENTO
-    // ========================================================
+    // Particionado diario derivado de window_start.
+    private static PartitionSpec metricsPartitionSpec(Schema schema) {
 
-    public static class TransactionEvent {
-
-        public String eventType;
-        public Double amount;
-        public long timestamp;
-
-        public TransactionEvent() {
-        }
-
-        public TransactionEvent(
-                String eventType,
-                Double amount,
-                long timestamp) {
-
-            this.eventType = eventType;
-            this.amount = amount;
-            this.timestamp = timestamp;
-        }
-    }
-
-    // ========================================================
-    // DESERIALIZACION DE EVENTOS JSON
-    // ========================================================
-
-    public static class ParseEvent
-            implements MapFunction<String, TransactionEvent> {
-
-        private transient ObjectMapper mapper;
-
-        @Override
-        public TransactionEvent map(String value)
-                throws Exception {
-
-            if (mapper == null) {
-
-                mapper = new ObjectMapper();
-            }
-
-            JsonNode json = mapper.readTree(value);
-
-            String eventType =
-                    json.path("event_type").asText(null);
-
-            JsonNode amountNode = json.get("amount");
-
-            Double amount =
-                    amountNode == null || amountNode.isNull()
-                            ? null
-                            : amountNode.asDouble();
-
-            long timestamp = OffsetDateTime.parse(
-                    json.get("timestamp").asText()
-            ).toInstant().toEpochMilli();
-
-            return new TransactionEvent(
-                    eventType,
-                    amount,
-                    timestamp
-            );
-        }
+        return PartitionSpec.builderFor(schema)
+                .day("window_start")
+                .build();
     }
 
     // ========================================================
@@ -341,7 +276,7 @@ public class LakehouseJob {
 
     public static class MetricsAggregate implements
             AggregateFunction<
-                    TransactionEvent,
+                    ParsedEvent,
                     MetricsAccumulator,
                     MetricsAccumulator> {
 
@@ -353,7 +288,7 @@ public class LakehouseJob {
 
         @Override
         public MetricsAccumulator add(
-                TransactionEvent event,
+                ParsedEvent event,
                 MetricsAccumulator accumulator) {
 
             accumulator.count++;
@@ -493,6 +428,20 @@ public class LakehouseJob {
 
         String streamArn = args[0];
 
+        // Parametros temporales y de cuarentena (valores acordados por
+        // defecto; sobrescribibles por variables FLINK_* opcionales).
+        JobSettings settings = JobSettings.fromEnvironment();
+
+        if (settings.lateTable.equals(TABLE)
+                || settings.invalidTable.equals(TABLE)) {
+
+            throw new IllegalArgumentException(
+                    "Las tablas de cuarentena deben ser distintas de la tabla de metricas"
+            );
+        }
+
+        LOG.info("Configuracion efectiva del job: {}", settings);
+
         // ====================================================
         // ENTORNO DE EJECUCION Y CHECKPOINTING
         // ====================================================
@@ -505,7 +454,7 @@ public class LakehouseJob {
 
         // Iceberg confirma los archivos mediante checkpoints.
         env.enableCheckpointing(
-                CHECKPOINT_MS,
+                settings.checkpointIntervalSeconds * 1000L,
                 CheckpointingMode.EXACTLY_ONCE
         );
 
@@ -516,25 +465,43 @@ public class LakehouseJob {
                 .setMaxConcurrentCheckpoints(1);
 
         // ====================================================
-        // INICIALIZAR CATALOGO Y TABLA
+        // INICIALIZAR CATALOGO Y TABLAS
         // ====================================================
 
         CatalogLoader catalogLoader =
                 createCatalogLoader();
 
-        TableIdentifier identifier =
+        TableIdentifier metricsTable =
                 TableIdentifier.of(DATABASE, TABLE);
+
+        TableIdentifier lateTable =
+                TableIdentifier.of(DATABASE, settings.lateTable);
+
+        TableIdentifier invalidTable =
+                TableIdentifier.of(DATABASE, settings.invalidTable);
+
+        Schema metricsSchema = metricsSchema();
 
         createIcebergTable(
                 catalogLoader,
-                identifier
+                metricsTable,
+                metricsSchema,
+                metricsPartitionSpec(metricsSchema)
         );
 
-        TableLoader tableLoader =
-                TableLoader.fromCatalog(
-                        catalogLoader,
-                        identifier
-                );
+        // Cuarentena: mismo esquema para tardios e invalidos.
+        Schema quarantineSchema = Quarantine.schema();
+
+        for (TableIdentifier quarantineTable
+                : new TableIdentifier[] {lateTable, invalidTable}) {
+
+            createIcebergTable(
+                    catalogLoader,
+                    quarantineTable,
+                    quarantineSchema,
+                    Quarantine.partitionSpec(quarantineSchema)
+            );
+        }
 
         // ====================================================
         // FUENTE KINESIS - LOCALSTACK
@@ -557,73 +524,76 @@ public class LakehouseJob {
                 KinesisSourceConfigOptions.InitialPosition.TRIM_HORIZON
         );
 
-        KinesisStreamsSource<String> source =
-                KinesisStreamsSource.<String>builder()
+        // Parser tolerante en la fuente: un registro invalido no lanza
+        // excepciones y no detiene el job.
+        KinesisStreamsSource<ParsedEvent> source =
+                KinesisStreamsSource.<ParsedEvent>builder()
                         .setStreamArn(streamArn)
                         .setSourceConfig(sourceConfig)
                         .setDeserializationSchema(
-                                new SimpleStringSchema()
+                                new EventContract.Deserializer()
                         )
                         .build();
 
         // ====================================================
-        // PROCESAMIENTO DE EVENTOS
+        // EVENT TIME Y VALIDACION
         // ====================================================
 
-        DataStream<TransactionEvent> events = env
+        // Watermarks generados en la fuente, por shard: el watermark del
+        // operador es el minimo entre los shards activos. No se reasigna
+        // un watermark global aguas abajo.
+        DataStream<ParsedEvent> parsed = env
 
                 .fromSource(
                         source,
-                        WatermarkStrategy.noWatermarks(),
+                        EventTime.strategy(settings),
                         "Kinesis LocalStack",
-                        org.apache.flink.api.common.typeinfo.Types.STRING
+                        TypeInformation.of(ParsedEvent.class)
                 )
 
-                .uid("kinesis-source")
+                .uid("kinesis-source");
 
-                .map(new ParseEvent())
+        SingleOutputStreamOperator<ParsedEvent> valid = parsed
 
-                .name("Parse JSON")
+                .process(new EventRouting.ValidateContract())
 
-                .uid("parse-json")
+                .name("Validate contract")
 
-                .assignTimestampsAndWatermarks(
+                .uid("validate-contract");
 
-                        WatermarkStrategy
-                                .<TransactionEvent>
-                                forBoundedOutOfOrderness(
-                                        Duration.ofSeconds(
-                                                WATERMARK_SECONDS
-                                        )
-                                )
+        // ====================================================
+        // DEDUPLICACION Y TARDIOS
+        // ====================================================
 
-                                .withTimestampAssigner(
-                                        (event, timestamp) ->
-                                                event.timestamp
-                                )
+        SingleOutputStreamOperator<ParsedEvent> onTime = valid
 
-                                .withIdleness(
-                                        Duration.ofSeconds(30)
-                                )
-                );
+                .keyBy(new ParsedEvent.ByTransactionId())
+
+                .process(new EventRouting.DeduplicateAndClassify(settings))
+
+                .name("Deduplicate and classify lateness")
+
+                .uid("deduplicate-classify");
 
         // ====================================================
         // AGREGACION STATEFUL
         // ====================================================
 
-        DataStream<RowData> metrics = events
+        SingleOutputStreamOperator<RowData> metrics = onTime
 
-                .filter(event ->
-                        event.eventType != null
-                )
-
-                .keyBy(event -> event.eventType)
+                .keyBy(new ParsedEvent.ByEventType())
 
                 .window(
                         TumblingEventTimeWindows.of(
-                                Time.seconds(WINDOW_SECONDS)
+                                Duration.ofSeconds(settings.windowSeconds)
                         )
                 )
+
+                .allowedLateness(
+                        Duration.ofSeconds(settings.allowedLatenessSeconds)
+                )
+
+                .sideOutputLateData(EventRouting.LATE_AT_WINDOW)
 
                 .aggregate(
                         new MetricsAggregate(),
@@ -637,15 +607,74 @@ public class LakehouseJob {
                 .uid("transaction-metrics");
 
         // ====================================================
-        // ICEBERG SINK
-        // API JAVA SOLICITADA EN LA PRE-ENTREGA 05
+        // CUARENTENA: TARDIOS E INVALIDOS
         // ====================================================
+
+        DataStream<RowData> lateRows = onTime
+
+                .getSideOutput(EventRouting.LATE)
+
+                .union(metrics.getSideOutput(EventRouting.LATE_AT_WINDOW))
+
+                .map(new Quarantine.ToRow(
+                        Quarantine.KIND_LATE,
+                        EventRouting.REASON_WINDOW_CLOSED_AT_AGGREGATION
+                ))
+
+                .returns(Quarantine.typeInfo())
+
+                .name("Late events")
+
+                .uid("late-events-rows");
+
+        DataStream<RowData> invalidRows = valid
+
+                .getSideOutput(EventRouting.INVALID)
+
+                .map(new Quarantine.ToRow(
+                        Quarantine.KIND_INVALID,
+                        "invalid"
+                ))
+
+                .returns(Quarantine.typeInfo())
+
+                .name("Invalid events")
+
+                .uid("invalid-events-rows");
+
+        // ====================================================
+        // ICEBERG SINKS
+        // ====================================================
+
+        int sinkParallelism = positiveIntEnv("FLINK_SINK_PARALLELISM");
 
         IcebergSink.forRowData(metrics)
 
-                .tableLoader(tableLoader)
+                .tableLoader(TableLoader.fromCatalog(catalogLoader, metricsTable))
 
-                .writeParallelism(positiveIntEnv("FLINK_SINK_PARALLELISM"))
+                .writeParallelism(sinkParallelism)
+
+                .uidSuffix("transaction-metrics-sink")
+
+                .append();
+
+        IcebergSink.forRowData(lateRows)
+
+                .tableLoader(TableLoader.fromCatalog(catalogLoader, lateTable))
+
+                .writeParallelism(sinkParallelism)
+
+                .uidSuffix("late-events-sink")
+
+                .append();
+
+        IcebergSink.forRowData(invalidRows)
+
+                .tableLoader(TableLoader.fromCatalog(catalogLoader, invalidTable))
+
+                .writeParallelism(sinkParallelism)
+
+                .uidSuffix("invalid-events-sink")
 
                 .append();
 

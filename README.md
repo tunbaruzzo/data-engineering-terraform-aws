@@ -415,6 +415,342 @@ siguen pendientes. La idempotencia protege frente a ejecuciones
 del script, no frente a submits externos hechos directamente
 contra Flink.
 
+### Productor consolidado del Capstone
+
+**Qué hace.** `producer/capstone_producer.py` genera lotes
+deterministas de transacciones `PURCHASE` y `REFUND` y, cuando se
+autoriza, los publica en el Kinesis de un laboratorio LocalStack.
+Un mismo lote alimenta las tres ramas del pipeline (Bronze, Flink
+e Iceberg, PostgreSQL).
+
+**Por qué existe.** Los productores anteriores se conservan como
+históricos, pero no sirven para el Capstone: `producer_flink.py`
+publica en AWS real con un perfil, y los de prueba tienen el
+puerto 4566 fijo. Además, la validación de deduplicación,
+ventanas, tardíos e inválidos necesita casos controlados y
+reproducibles. El productor reutiliza `validate_event`, el mismo
+contrato que aplica el consumidor PostgreSQL, y agrega el formato
+UUID de `transaction_id` que el consumidor exige al persistir.
+
+**Casos que genera:**
+
+| Caso | Qué produce |
+|---|---|
+| `valid` | Transacción válida con UUID determinista; proporción de reembolsos configurable |
+| `duplicate` | Copia exacta (mismo `transaction_id` y contenido), posterior al original |
+| `out_of_order` | Event time anterior al máximo previo, dentro del límite de desorden |
+| `late` | Event time cuya ventana ya cerró: máximo previo − watermark − ventana − margen |
+| `invalid` | Siete tipos rotativos: JSON mal formado, campo faltante, tipo desconocido, importe negativo, timestamp sin zona, id no UUID, moneda distinta |
+
+**Cómo se ejecuta.** Generar y validar sin red (no publica, no
+consulta Docker ni AWS):
+
+```powershell
+.\.venv\Scripts\python.exe -I -B producer\capstone_producer.py generate --count 40 --seed 2026 --base-time 2026-12-08T12:00:00+00:00 --duplicates 4 --out-of-order 4 --late 3 --invalid 7
+```
+
+Con `--output <archivo>.jsonl` se guarda cada registro con su
+caso, partition key y datos; el archivo debe ser nuevo. La
+publicación usa el modo `publish` con `--project`,
+`--localstack-port`, `--confirm-publish` y `--publish-log`, y
+exige además `--allow-invalid` si el lote contiene inválidos.
+
+**Configuración relevante:**
+
+| Parámetro | Uso |
+|---|---|
+| `--seed`, `--base-time` | Reproducibilidad: los mismos valores generan el mismo lote |
+| `--count`, `--interval-ms`, `--send-interval-ms` | Volumen, separación de tiempos de evento y pausa entre envíos |
+| `--refund-ratio` | Proporción de `REFUND` |
+| `--duplicates`, `--out-of-order`, `--late`, `--invalid` | Cantidad de cada caso controlado |
+| `--window-seconds`, `--watermark-seconds`, `--late-margin-seconds` | Parámetros temporales; deben coincidir con los definitivos del job Flink |
+| `--partition-key` | `transaction_id` (reparto entre shards), `user_id` o `fixed` (concentración en un shard) |
+
+**Aislamiento en `publish`.** El endpoint se construye como
+`http://127.0.0.1:<puerto>`: no se acepta un endpoint libre. Se
+rechazan proyectos históricos protegidos, perfiles y tokens AWS
+heredados, credenciales no ficticias y región o
+`AWS_ENDPOINT_URL*` discordantes. Se anulan los archivos AWS del
+usuario, los proxies y la metadata EC2. Se exige un único
+contenedor LocalStack del proyecto, saludable y publicado en ese
+puerto, y la cuenta STS local `000000000000`. No hay reintentos
+automáticos: ante un error, la publicación se detiene y el
+registro indica qué se envió.
+
+**Resultados comprobados.** `tests/test_capstone_producer.py`
+20/20, sin red; la regresión del contrato
+(`tests/test_producer_flink.py`) también pasa. El modo `generate`
+produjo un lote de 58 registros sin inconsistencias. No se
+publicaron eventos: el stream de gen3 se mantiene vacío hasta que
+el procesamiento de Flink y el consumidor puedan validar los
+resultados.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest discover -s tests -p "test_capstone_producer.py" -v
+```
+
+**Limitaciones.** La publicación todavía no se ejercitó. El
+reparto por shard es una estimación por MD5 que supone 2 shards de
+rango uniforme. La tardanza se calcula sobre la secuencia del
+lote; en Flink depende además del watermark mínimo entre shards y
+de la idleness. Los parámetros temporales son provisorios. Los
+inválidos no deben publicarse hasta que Flink y el consumidor los
+traten: hoy un JSON mal formado provoca una excepción en el parser
+del job.
+
+### Procesamiento Flink: contrato, event time y deduplicación
+
+Este bloque prepara el job Java para recibir el lote controlado del
+productor sin fallar y con una semántica temporal explícita. El
+código está compilado y probado con pruebas unitarias; todavía no
+se ejecutó en gen3 (ver "Reemplazo del job en gen3" al final de
+esta sección).
+
+**Topología.**
+
+```text
+Kinesis (2 shards, watermark por shard)
+  -> validate-contract ──(inválidos)──────────────> invalid_events
+  -> keyBy(transaction_id) deduplicate-classify
+       ├─ duplicado: se cuenta y se descarta
+       └─ tardío ───────────────────────────────────> late_events
+  -> keyBy(eventType) ventana tumbling transaction-metrics
+       └─ sideOutputLateData (respaldo) ────────────> late_events
+  -> transaction_metrics
+```
+
+**Contrato.** `EventContract.java` replica `validate_event` del
+productor más el control de UUID: exactamente seis campos
+(`transaction_id`, `user_id`, `event_type`, `amount`, `currency`,
+`timestamp`), tipos y montos permitidos, moneda `ARS` y timestamp
+ISO 8601 con offset cero. El parser no lanza excepciones: cada
+evento inválido sale con un motivo explícito (`malformed_json`,
+`field_set_mismatch`, `unknown_event_type`, `amount_out_of_range`,
+`timestamp_not_utc`, `invalid_transaction_id`, entre otros) y el
+payload original. Una prueba Java clasifica una muestra real del
+productor (46 registros, 7 inválidos) igual que la validación
+Python.
+
+**Watermarks por shard.** Antes, la fuente usaba
+`noWatermarks()` y la estrategia se aplicaba después del parseo,
+con un único generador para ambos shards. Ahora la estrategia se
+pasa a `fromSource`. El lector del conector
+`flink-connector-aws-kinesis-streams` 5.1.0-1.20 mantiene una
+salida de watermark por shard; el watermark del operador es el
+mínimo entre los shards activos. Solo los eventos válidos
+adelantan el watermark: un timestamp inválido no puede cerrar
+ventanas. Un shard sin datos durante 30 s se marca como inactivo y
+deja de frenar el avance. Si ese shard vuelve con eventos
+antiguos, el watermark combinado no retrocede: los eventos cuya
+ventana ya cerró se clasifican como tardíos, y el shard vuelve a
+contar en el mínimo cuando su propio watermark alcanza a los demás.
+Un shard que nunca emitió no participa del mínimo.
+
+**Tardíos.** Un evento es tardío cuando el fin de su ventana
+(menos 1 ms) más el allowed lateness es menor o igual que el
+watermark actual. Es la misma regla que aplica el operador de
+ventanas. La clasificación se hace en la deduplicación, para que
+el tardío conserve su motivo y su payload. `sideOutputLateData`
+queda como respaldo para el caso en que el watermark avance entre
+ambos operadores (solo posible con paralelismo mayor que 1). Con
+allowed lateness 0 no hay reemisión de ventanas.
+
+**Deduplicación.** Antes de agregar, el flujo se particiona por
+`transaction_id` y un `ValueState` registra los identificadores
+vistos. Se conserva el primer evento; los duplicados se cuentan y
+se descartan sin llegar a los agregados ni a la cuarentena de
+tardíos. El estado tiene un TTL de 24 h, igual a la retención del
+stream: un duplicado no puede reaparecer en Kinesis después de que
+el original expiró. Límites:
+
+- El TTL corre en tiempo de procesamiento y se renueva al crear o
+  escribir el estado (`OnCreateAndWrite`); un valor vencido no se
+  devuelve (`NeverReturnExpired`).
+- Un replay sin restaurar checkpoint o savepoint pierde el
+  historial y vuelve a aceptar los eventos.
+- La deduplicación cubre duplicados de origen; la consistencia ante
+  fallos depende de los checkpoints y del commit transaccional de
+  Iceberg, que se validarán en 1.7.
+
+**Cuarentena en Iceberg.** Los tardíos y los inválidos se guardan
+en dos tablas con el mismo esquema, `late_events` e
+`invalid_events`. Se usan dos tablas para conservar el nombre
+`late_events` que exige el checklist. Ambas se particionan por
+`day(processed_at)`.
+
+| Columna | Tipo | Contenido |
+|---|---|---|
+| `kind` | string, obligatorio | `late` o `invalid` |
+| `reason` | string, obligatorio | Motivo del rechazo |
+| `transaction_id` | string, opcional | Nulo si el payload no lo trae válido |
+| `event_time` | timestamp, opcional | Event time UTC, si se pudo parsear |
+| `processed_at` | timestamp, obligatorio | Momento de procesamiento |
+| `raw_payload` | string, obligatorio | Payload original |
+| `event_type` | string, opcional | Tipo, si se pudo leer |
+| `amount` | double, opcional | Importe, si se pudo leer |
+
+**Métricas.** Contadores Flink `validEvents`, `invalidEvents`,
+`duplicateEventsDiscarded` y `lateEvents`, visibles en la Web UI y
+en la API REST.
+
+**Configuración.** `JobSettings.java` lee variables opcionales;
+vacías, rigen los valores por defecto. Compose las pasa a ambos
+servicios Flink y `.env.example` las documenta comentadas. Se leen
+al ejecutar `flink run`: un cambio exige recrear el JobManager y
+reenviar el job.
+
+| Variable | Por defecto | Uso |
+|---|---|---|
+| `FLINK_WINDOW_SECONDS` | 60 | Ventana tumbling |
+| `FLINK_WATERMARK_SECONDS` | 10 | Desorden tolerado |
+| `FLINK_IDLENESS_SECONDS` | 30 | Inactividad de un shard |
+| `FLINK_ALLOWED_LATENESS_SECONDS` | 0 | Tolerancia después del cierre |
+| `FLINK_DEDUP_TTL_HOURS` | 24 | Horizonte de deduplicación |
+| `FLINK_CHECKPOINT_INTERVAL_SECONDS` | 60 | Intervalo de checkpoints |
+| `FLINK_LATE_TABLE` | `late_events` | Tabla de tardíos |
+| `FLINK_INVALID_TABLE` | `invalid_events` | Tabla de inválidos |
+
+Las ventanas y los timestamps se expresan en UTC. El paralelismo
+(1) y el backend de estado (HashMap) no cambiaron.
+
+**Reproducibilidad.**
+
+```powershell
+cd flink-app
+mvn -B test      # 17 pruebas: contrato, watermarks, deduplicación, tardíos, TTL y cuarentena
+mvn -B package   # genera target/lakehouse-local.jar (no se versiona)
+```
+
+**Resultados comprobados.** `mvn test` 17/17. `mvn package`
+generó un JAR de 162403411 bytes sin clases de prueba. El JAR
+anterior se respaldó fuera del repositorio.
+
+**Compatibilidad y limitaciones.** El JAR nuevo no puede restaurar
+los checkpoints del job anterior: cambió el tipo de salida de la
+fuente y el estado de la ventana. Como el stream de gen3 está
+vacío, el reemplazo previsto es cancelar el job y hacer un submit
+nuevo sin restaurar. Los inválidos cuentan como actividad para la
+idleness. Un evento válido con fecha futura adelanta el watermark,
+porque el contrato no limita el event time.
+
+**Reemplazo del job en gen3 (primer intento).** Motivo: la nueva
+topología cambia el tipo de salida de la fuente y el estado de la
+ventana, así que no puede restaurar el estado anterior. Como el
+stream estaba vacío, se decidió cancelar el job y enviar el nuevo
+JAR sin restaurar. Resultado:
+
+- El job anterior quedó `CANCELED` y conserva su último checkpoint,
+  `chk-42`, con `_metadata` en el volumen.
+- El submit nuevo falló en el cliente, al construir el grafo y
+  antes de crear un job: el sink de métricas recibió
+  `uidSuffix("transaction-metrics")`, que Iceberg 1.10.1 usa como
+  UID del sink y que choca con el UID de la ventana.
+- El script registró `SUBMIT_AMBIGUOUS`, conservó la copia temporal
+  y no reenvió.
+- Antes del fallo, el job alcanzó a crear las tablas vacías
+  `late_events` e `invalid_events`; `transaction_metrics` no cambió.
+
+Las pruebas unitarias no detectaron el problema porque no construyen
+el grafo completo.
+
+**Corrección y segundo intento.** Los sinks pasaron a usar los UID
+`transaction-metrics-sink`, `late-events-sink` e
+`invalid-events-sink`. Con el intento fallido resuelto manualmente,
+el JAR corregido (SHA256 `e7d8a9f8…ae1ff3`) arrancó como job
+`31c63d44fb53b281abcb58d84fdcce68`.
+
+- El job está RUNNING, con los tres sinks y la configuración
+  acordada.
+- Los checkpoints se completan en reposo.
+- Las métricas nuevas están disponibles, en 0.
+
+En el arranque, el sink de `late_events` no encontró el driver
+JDBC de PostgreSQL y Flink reinició el job automáticamente. El
+driver viaja dentro del JAR de la aplicación, y en un clúster de
+sesión que ya ejecutó otro job el registro de `DriverManager` queda
+asociado al classloader anterior. Se resolvió ubicando el driver
+en `/opt/flink/lib`; ver la sección siguiente.
+
+Este arranque valida la topología y el checkpointing en reposo. No
+valida todavía el procesamiento de eventos, la deduplicación, la
+clasificación de tardíos ni la consistencia entre ramas.
+
+### Imagen Flink del laboratorio y estrategia de reinicio
+
+**Qué hacemos.** JobManager y TaskManager usan la imagen
+`data-engineering-capstone-flink:1.20.5-pg42.7.8`, construida
+desde `docker/flink/Dockerfile`. Es la imagen oficial
+`flink:1.20.5-scala_2.12-java11`, fijada por digest, más el driver
+JDBC de PostgreSQL 42.7.8 en `/opt/flink/lib`.
+
+- **Driver.** Se descarga de Maven Central durante la construcción,
+  con `ADD --checksum` (SHA256 fijo `2a32a9dc…ab7c7`), y queda
+  con permisos de lectura para el usuario `flink`.
+- **`pom.xml`.** Declara el driver como `provided`: el JAR del job
+  ya no lo incluye.
+- **Resto de la imagen.** Usuario, entrypoint y configuración de
+  la imagen base no cambian.
+
+**Por qué.** El catálogo Iceberg usa `DriverManager`. Si el driver
+viaja en el JAR del job, en un clúster de sesión queda registrado
+con el classloader del primer job, y los siguientes pueden fallar
+con `No suitable driver found`. Flink recomienda cargar los drivers
+JDBC desde `lib/`
+([classloading](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/ops/debugging/debugging_classloading/)).
+
+**Estrategia de reinicio.** Se definió una sola vez, en el
+JobManager, y el job no la sobrescribe por código:
+
+- `exponential-delay`, de 5 s a 60 s.
+- Multiplicador 2.0 y jitter 0.1.
+- Hasta 5 reintentos consecutivos; si se agotan, el job pasa a
+  FAILED.
+- Tras 5 min sin fallas, el backoff y el contador de reintentos
+  vuelven a su valor inicial.
+
+A diferencia del `fixed-delay` anterior (3 intentos en total), no
+agota un cupo fijo de reinicios a lo largo de la vida del job:
+solo falla ante 5 fallas seguidas sin un período estable
+([recuperación ante fallas](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/ops/state/task_failure_recovery/)).
+
+**Cómo se reproduce desde un clon limpio.** No hace falta copiar
+dependencias al host: `up` construye la imagen si no existe.
+
+```powershell
+.\scripts\Initialize-CapstoneSession.ps1 -ProjectName <proyecto> -LocalStackPort <puerto> -PostgresHostPort <puerto> -FlinkUiPort <puerto>
+docker compose build jobmanager taskmanager
+docker compose up -d
+```
+
+Para reemplazar solo los servicios Flink de un laboratorio existente
+sin tocar sus dependencias:
+
+```powershell
+docker compose up -d --no-deps --no-build --pull never --force-recreate jobmanager taskmanager
+```
+
+**Resultados comprobados en gen3.**
+
+- Se recrearon solo el JobManager y el TaskManager. LocalStack,
+  PostgreSQL y los checkpoints anteriores se conservaron.
+- Hay un solo driver en cada contenedor, con el SHA256 esperado y
+  legible por `flink`.
+- La estrategia de reinicio aparece en la configuración efectiva
+  del JobManager.
+
+**Regresión del classloader.** El primer job sobre la JVM nueva
+arrancó sin errores. Se canceló y se envió de nuevo el mismo JAR
+sobre la **misma JVM** del TaskManager (mismo ResourceID y mismo
+arranque del proceso): la condición que había originado el fallo.
+
+- El segundo job (`5c476467cc247c9f67f391d8c8654b26`) quedó
+  RUNNING, con su primer checkpoint completado.
+- 0 excepciones, 0 reinicios y 0 errores JDBC.
+- La invocación idempotente del submit no lo duplicó.
+
+Esto valida el arranque y el checkpointing en reposo. El
+procesamiento de eventos sigue pendiente.
+
 ### Estado vigente del Capstone
 
 La tabla de la sección "Estado de implementación" refleja el
@@ -428,6 +764,8 @@ registro. El estado vigente es el siguiente:
 | Docker Compose | 🔄 Servicios de gen3 iniciados con checkpoints persistentes y parametrización de Flink; primer checkpoint del job escrito en el volumen; procesamiento pendiente |
 | Firehose en el entorno local modular | ✅ Entrega a Bronze validada en un laboratorio de reconstrucción anterior; en gen3 solo se verificó la configuración (`bronze/ingesta/`) |
 | Submit automatizado del job Flink | ✅ Submit real en gen3: job RUNNING, primer checkpoint completado en reposo e idempotencia comprobada; compilación integrada y recuperación desde checkpoint pendientes |
+| Productor consolidado | 🔄 Implementado y probado sin red (casos controlados, reproducible, aislamiento); publicación pendiente |
+| Procesamiento Flink (contrato, watermarks por shard, deduplicación, cuarentena) | 🔄 Compilado y probado (17/17); job en gen3 con imagen Flink propia (driver JDBC en `lib/`), checkpoints en reposo y regresión del classloader superada; validación con eventos pendiente |
 
 ## Estado de implementación
 
