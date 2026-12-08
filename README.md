@@ -187,6 +187,248 @@ alcance del despliegue actual.
 El Capstone no contempla operaciones de despliegue
 contra AWS real ni migraciones de estados históricos.
 
+## Operación del laboratorio local
+
+### Qué es un laboratorio y por qué se aísla
+
+Cada laboratorio es un proyecto Docker Compose independiente
+(nombre, volúmenes, red y puertos propios) con su directorio
+privado de ejecución en
+`%LOCALAPPDATA%\DataEngineering\capstone-runs\<proyecto>`,
+fuera del repositorio, donde quedan estados, planes y registros.
+
+LocalStack se ejecuta con `PERSISTENCE=0`: después de un apagado
+no se asume que los recursos sigan existiendo. Por eso cada
+reconstrucción usa un proyecto nuevo, sin reutilizar estados,
+catálogos JDBC ni checkpoints de generaciones anteriores, que
+se conservan intactas.
+
+### Secuencia operativa
+
+Los scripts de `scripts/` encadenan las protecciones necesarias:
+credenciales ficticias, endpoints explícitos de loopback,
+eliminación de perfiles y endpoints AWS heredados, verificación
+de proyecto, puertos y volúmenes, y planes Terraform auditados
+antes de aplicarlos. Se ejecutan desde PowerShell 5.1 en la raíz
+del repositorio, con el entorno virtual `.venv` disponible.
+
+| Paso | Script | Qué hace | Estado |
+|---|---|---|---|
+| 1 | `Initialize-CapstoneSession.ps1` | Configura solo la sesión PowerShell actual: credenciales `test`, endpoints `127.0.0.1:<puerto>` y variables del proyecto. No inicia servicios ni ejecuta Terraform. | Validado en laboratorios del Capstone |
+| 2 | `Start-CapstoneBootstrap.ps1` | Verifica que el proyecto sea nuevo, inicia LocalStack, audita el override de tflocal y crea el bucket del backend remoto (4 recursos) con un plan guardado. | Validado; reproducido en gen3 |
+| 3 | `Deploy-CapstoneInfrastructure.ps1 -Mode Deploy` | Genera y audita el override, inicializa el backend S3, valida, planifica y aplica exactamente el plan auditado (25 recursos, solo creaciones), verifica por API y comprueba idempotencia. `-Mode Inspect` solo lee el estado existente. | Validado; reproducido en gen3 |
+| 4 | `docker compose up -d --no-recreate postgres checkpoint-init jobmanager taskmanager` | Inicia PostgreSQL (esquema y roles por scripts de inicialización), el preparador de permisos de checkpoints, JobManager y TaskManager. `--no-recreate` evita recrear LocalStack, que perdería sus recursos con `PERSISTENCE=0`. | Servicios iniciados y verificados en gen3; procesamiento pendiente |
+| 5 | `Submit-CapstoneFlinkJob.ps1` | Envía el job Java con controles de aislamiento, ARN tomado del estado remoto y contrastado con el stream, prevención de jobs duplicados y registro operativo. | Modo Plan verificado en gen3; submit real pendiente |
+
+El paso 4 se ejecuta en una sesión inicializada con el paso 1
+para el mismo laboratorio, por ejemplo:
+
+```powershell
+.\scripts\Initialize-CapstoneSession.ps1 -ProjectName data-engineering-capstone-gen3 -LocalStackPort 4570 -PostgresHostPort 5435 -FlinkUiPort 8083
+docker compose -f docker-compose.yml -p data-engineering-capstone-gen3 up -d --no-recreate postgres checkpoint-init jobmanager taskmanager
+```
+
+Ejemplo para un laboratorio `data-engineering-capstone-gen3`:
+
+```powershell
+.\scripts\Start-CapstoneBootstrap.ps1 -ProjectName data-engineering-capstone-gen3 -LocalStackPort 4570 -PostgresHostPort 5435 -FlinkUiPort 8083
+.\scripts\Deploy-CapstoneInfrastructure.ps1 -Mode Deploy -ProjectName data-engineering-capstone-gen3 -LocalStackPort 4570 -PostgresHostPort 5435 -FlinkUiPort 8083
+```
+
+Los scripts deben invocarse sin redirigir stderr (`2>&1`):
+en PowerShell 5.1 esa redirección convierte las advertencias
+que tflocal escribe en stderr en errores terminantes.
+
+`terraform/environments/local/backend.local.hcl` corresponde a la
+inicialización manual con el puerto 4566. Los scripts generan su
+propia configuración de backend para el puerto de cada laboratorio
+dentro del directorio privado de ejecución.
+
+### Submit controlado del job Flink
+
+`scripts/Submit-CapstoneFlinkJob.ps1` tiene dos modos:
+
+- **Plan** (predeterminado): simulación estrictamente de solo
+  lectura. No es un `terraform plan`: no compila, no envía jobs
+  ni crea archivos. Muestra cada control superado y el primer
+  bloqueo encontrado.
+- **Submit**: copia temporalmente el JAR al JobManager, verifica
+  su SHA256 y ejecuta `flink run` en modo detached. Captura el
+  JobID, espera el estado RUNNING y deja un registro sin secretos
+  en `capstone-runs\<proyecto>\flink-submits\`.
+
+Por qué estos controles:
+
+- **Aislamiento:** contenedores identificados por etiquetas Compose
+  (uno por servicio), puertos publicados del laboratorio elegido y
+  variables de JobManager y TaskManager verificadas sin exponer
+  secretos.
+- **ARN verificable:** se obtiene de los outputs del estado remoto y
+  se contrasta con el stream local y con la cuenta informada por STS
+  local; no se asume un identificador de cuenta fijo.
+- **Idempotencia:** si ya existe un job activo con procedencia,
+  artefacto y configuración verificados, no se reenvía; ante jobs
+  sin procedencia, duplicados o estados desconocidos, aborta. Nunca
+  cancela jobs. Un mutex por laboratorio evita ejecuciones
+  concurrentes del script en el mismo host (no protege frente a
+  submits externos realizados directamente contra Flink).
+- **Intención previa:** antes de cualquier operación externa se
+  persiste un registro de intención; ver "Registro de intención y
+  primer submit real" más abajo.
+- **Incertidumbre:** si el submit queda ambiguo (timeout o sin
+  JobID), se registra `SUBMIT_AMBIGUOUS`, se conserva la copia
+  temporal y se bloquean nuevos submits hasta registrar una
+  resolución explícita (`resolution-<registro>.json` con
+  `decision`, `resolvedBy`, `verified` y `utc`), después de
+  inspeccionar Flink y sus logs.
+- **Restauración:** `-RestoreFromCheckpoint` acepta solo rutas
+  `/opt/flink/checkpoints/<jobId>/chk-<n>` con metadatos legibles;
+  usa el modo `no_claim` y no habilita `allowNonRestoredState`.
+
+```powershell
+.\scripts\Initialize-CapstoneSession.ps1 -ProjectName data-engineering-capstone-gen3 -LocalStackPort 4570 -PostgresHostPort 5435 -FlinkUiPort 8083
+.\scripts\Submit-CapstoneFlinkJob.ps1 -ProjectName data-engineering-capstone-gen3 -LocalStackPort 4570 -PostgresHostPort 5435 -FlinkUiPort 8083
+```
+
+Pruebas del script, en `tests/submit/` (no inician servicios ni envían jobs):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\submit\Test-SubmitFlinkJobNegative.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\submit\Test-SubmitFlinkJobLock.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\submit\Test-SubmitFlinkJobAmbiguity.ps1
+```
+
+Estas pruebas validan rechazos y controles internos; no sustituyen
+la ejecución funcional del submit contra un laboratorio en marcha.
+
+### Reconstrucción gen3 (8 de diciembre de 2026)
+
+Qué se hizo: se reconstruyó el laboratorio completo en un proyecto
+nuevo, `data-engineering-capstone-gen3` (LocalStack 4570,
+PostgreSQL 5435, Flink UI 8083), sin reutilizar estados, volúmenes,
+catálogos ni checkpoints de generaciones anteriores, que se
+conservan.
+
+Por qué: con `PERSISTENCE=0` no puede asumirse que los recursos
+de laboratorios anteriores sigan existiendo tras un apagado, y el
+nuevo prefijo de Firehose debía quedar aplicado desde el inicio.
+
+Resultados comprobados:
+
+| Componente | Resultado | Evidencia |
+|---|---|---|
+| Bootstrap del backend | 4/4 recursos; versionado, AES256 y bloqueo público | Plan SHA256 `55E4BF81…D75F` |
+| Infraestructura modular | 25/25 recursos; plan auditado con 25 creaciones, 0 modificaciones y 0 eliminaciones; override con 110 URLs, todas locales | Plan SHA256 `63512FEE…9B89`; estado remoto serial 2, SHA256 `CAEB1AF7…F258`, respaldado |
+| Idempotencia | Plan posterior sin cambios | Salida del script de despliegue |
+| Kinesis | ACTIVE, 2 shards abiertos que cubren todo el rango de hash, retención 24 h | Consulta API local |
+| Firehose | ACTIVE, origen en el stream, destino `lakehouse` con prefijo `bronze/ingesta/` | Consulta API local (solo configuración) |
+| Red e IAM | VPC con 2 subredes privadas, endpoint S3 de tipo Gateway, sin Internet Gateway; 3 roles, 2 políticas y 2 alarmas | Consulta API local |
+| PostgreSQL 16.16 | Saludable; 8 roles (4 con login, ninguno superusuario), 3 tablas y la vista materializada en `analytics`, sin errores de inicialización | Consultas de catálogo y logs |
+| Flink 1.20.5 | JobManager y TaskManager activos; 2 slots libres; 0 jobs; checkpoints `filesystem` en `file:///opt/flink/checkpoints`, retención al cancelar, reinicio fixed-delay (3 intentos, 10 s); volumen `flink:flink 770` y escribible por `flink` | API REST y configuración efectiva |
+| Submit en modo Plan | 13 controles superados, sin bloqueos y sin escrituras | Salida del script |
+
+Qué todavía no está validado: la entrega de eventos nuevos a
+Bronze en gen3 (solo se verificó la configuración de Firehose),
+el procesamiento del job Flink, los checkpoints del job, la
+persistencia en Iceberg y PostgreSQL, y el procesamiento integral
+del pipeline. El submit y el primer checkpoint se registran en la
+sección siguiente.
+
+### Registro de intención y primer submit real (8 de diciembre de 2026)
+
+**Qué hacemos.** Antes de copiar el JAR al JobManager o ejecutar
+`flink run`, el script persiste
+`capstone-runs\<proyecto>\flink-submits\intent-<utc>-<intentId>.json`.
+Ese registro identifica el laboratorio (proyecto, puertos e IDs de
+contenedores), el artefacto (SHA256 y tamaño), el ARN del stream,
+la configuración del job y su huella, el estado Terraform (bucket,
+clave, lineage y serial) y la ruta temporal prevista
+`/tmp/capstone-submit-<sha16>-<intentId>.jar`. No contiene
+secretos. Cada resultado final (`submit-*.json`) referencia el
+`intentId`.
+
+**Por qué.** Si la ventana se cierra, el proceso se termina o se
+interrumpe con Ctrl+C entre el submit y su registro, antes no
+quedaba rastro: un submit posterior podía duplicar el job si
+Flink todavía no lo mostraba. Ahora una intención sin resultado
+concluyente bloquea Plan y Submit aunque no haya jobs visibles,
+y la copia temporal queda asociada a su intención por el nombre.
+
+**Cómo.** La escritura usa un archivo `.partial` creado con
+`CreateNew` (nunca sobrescribe), `Flush(true)` hacia el disco,
+renombrado sin sobrescritura y relectura verificada. Si algo
+falla, el script aborta antes de cualquier operación externa.
+Bloquean una intención sin resultado, un `SUBMIT_AMBIGUOUS` sin
+resolución, un `.partial` remanente, registros corruptos o
+inconsistentes y más de un resultado por intención. Cierran la
+intención un JobID confirmado o un fallo comprobado antes del
+comando remoto (`ABORTED_BEFORE_SUBMIT`). Nada se resuelve de
+forma automática: la resolución manual
+(`resolution-<archivo>.json`) exige `decision`, `resolvedBy`,
+`verified` y `utc`, y los registros originales se conservan. Los
+modos Plan y Submit informan las copias `/tmp/capstone-submit-*.jar`
+que encuentren en el JobManager y su intención, sin eliminarlas.
+
+Limitación: el flush protege frente a la terminación del proceso;
+ante cortes de energía o caídas del sistema, la durabilidad final
+depende del sistema de archivos, la caché del disco y el hardware.
+Un renombrado perdido deja un `.partial`, que bloquea.
+
+**Procedimiento ejecutado** (sesión inicializada para gen3; sin
+`-Build`, con la configuración REST por defecto):
+
+```powershell
+.\scripts\Submit-CapstoneFlinkJob.ps1 -Mode Plan -ProjectName data-engineering-capstone-gen3 -LocalStackPort 4570 -PostgresHostPort 5435 -FlinkUiPort 8083
+.\scripts\Submit-CapstoneFlinkJob.ps1 -Mode Submit -ProjectName data-engineering-capstone-gen3 -LocalStackPort 4570 -PostgresHostPort 5435 -FlinkUiPort 8083 -TimeoutSeconds 300
+```
+
+Validación del checkpoint, de solo lectura, con la API REST de
+Flink 1.20 (`GET /jobs/:jobid/checkpoints`): se considera válido
+solo un checkpoint con estado `COMPLETED`, no uno iniciado. Los
+metadatos se comprueban en el volumen sin modificarlos.
+
+Prueba de idempotencia: con el job RUNNING, se repite el mismo
+comando en modo Submit. El resultado esperado es `SIN REENVIO`,
+con un registro `ALREADY_ACTIVE_VERIFIED`, sin nuevas intenciones,
+copias ni jobs.
+
+Resultados comprobados:
+
+| Control | Resultado |
+|---|---|
+| Pruebas del script | Intenciones y submits ambiguos 35/35; negativas 20/20; exclusión mutua 5/5; parser de PowerShell 5.1 sin errores |
+| Modo Plan | 14 controles superados; 0 copias temporales, 0 intenciones pendientes, 0 jobs, 2/2 slots; sin escrituras |
+| Submit | Intención persistida antes de la copia; SHA256 de la copia igual al del JAR (`f5b37b09…be5b`); JobID `362d87f83680ff11fb4b86498d57243d`; RUNNING con los 4 vértices; único job activo; resultado `SUBMIT_RUNNING` asociado a la intención; copia temporal retirada; sin error por el tamaño del JAR (162383354 bytes) |
+| Primer checkpoint | chk-1 `COMPLETED` en 112 ms, 5572 bytes de estado, 0 fallidos; modo `exactly_once`, intervalo 60 s, timeout 120 s, externalización sin borrado al cancelar; `_metadata` (8542 bytes) visible desde JobManager y TaskManager; 0 excepciones |
+| Idempotencia | Segunda invocación: `ALREADY_ACTIVE_VERIFIED`; mismo JobID; un único job activo |
+
+Evidencia: registros en `flink-submits\` y respuestas REST de
+Flink guardadas en `capstone-runs\data-engineering-capstone-gen3\evidence-b3\`,
+fuera del repositorio; capturas intermedias 05o–05t propuestas en
+`CHECKLIST_FINAL.md`.
+
+Limitaciones: el checkpoint se completó en reposo, sin eventos.
+Valida el mecanismo de checkpointing y el almacenamiento
+persistente, pero no el procesamiento, la consistencia, la
+escritura en Iceberg ni la recuperación desde checkpoint, que
+siguen pendientes. La idempotencia protege frente a ejecuciones
+del script, no frente a submits externos hechos directamente
+contra Flink.
+
+### Estado vigente del Capstone
+
+La tabla de la sección "Estado de implementación" refleja el
+cierre de la consolidación del repositorio y se conserva como
+registro. El estado vigente es el siguiente:
+
+| Componente | Estado vigente |
+|---|---|
+| Entorno modular Terraform LocalStack | ✅ Validado en laboratorios del Capstone y reproducido en gen3 (25 recursos, idempotencia); auditoría integral pendiente |
+| Backend remoto y bootstrap | ✅ Validado y reproducido en gen3; `tflocal apply` literal desde clon limpio pendiente |
+| Docker Compose | 🔄 Servicios de gen3 iniciados con checkpoints persistentes y parametrización de Flink; primer checkpoint del job escrito en el volumen; procesamiento pendiente |
+| Firehose en el entorno local modular | ✅ Entrega a Bronze validada en un laboratorio de reconstrucción anterior; en gen3 solo se verificó la configuración (`bronze/ingesta/`) |
+| Submit automatizado del job Flink | ✅ Submit real en gen3: job RUNNING, primer checkpoint completado en reposo e idempotencia comprobada; compilación integrada y recuperación desde checkpoint pendientes |
+
 ## Estado de implementación
 
 Los componentes provenientes de las pre-entregas

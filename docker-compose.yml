@@ -82,6 +82,17 @@ services:
   # APACHE FLINK - JOBMANAGER
   # ==========================================================
 
+  # Preparar permisos del volumen antes de iniciar Flink.
+  checkpoint-init:
+    image: flink:1.20.5-scala_2.12-java11
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["chown flink:flink /opt/flink/checkpoints && chmod 0770 /opt/flink/checkpoints"]
+    network_mode: none
+    restart: "no"
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
+
   jobmanager:
     image: flink:1.20.5-scala_2.12-java11
 
@@ -94,20 +105,40 @@ services:
       # Credenciales ficticias, exclusivas del entorno emulado.
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
-      AWS_REGION: us-east-1
-      AWS_DEFAULT_REGION: us-east-1
+      AWS_REGION: ${KINESIS_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${KINESIS_REGION:-us-east-1}
       POSTGRES_USER: ${CATALOG_DB_USER:?Usuario catalogo requerido}
       POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:?Password catalogo requerido}
+      # Configuracion compartida por los procesos Flink.
+      FLINK_LOCALSTACK_ENDPOINT: http://localstack:4566
+      FLINK_WAREHOUSE_URI: ${FLINK_WAREHOUSE_URI:-s3://lakehouse/warehouse}
+      FLINK_CATALOG_NAME: ${FLINK_CATALOG_NAME:-jdbc_catalog}
+      FLINK_ICEBERG_DATABASE: ${FLINK_ICEBERG_DATABASE:-lakehouse_db}
+      FLINK_ICEBERG_TABLE: ${FLINK_ICEBERG_TABLE:-transaction_metrics}
+      FLINK_CATALOG_JDBC_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_DB:?POSTGRES_DB es obligatorio}"
+      FLINK_PARALLELISM: ${FLINK_PARALLELISM:-1}
+      FLINK_SINK_PARALLELISM: ${FLINK_SINK_PARALLELISM:-1}
 
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
-        parallelism.default: 1
+        parallelism.default: ${FLINK_PARALLELISM:-1}
+        execution.checkpointing.storage: filesystem
+        execution.checkpointing.dir: file:///opt/flink/checkpoints
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 3
+        restart-strategy.fixed-delay.delay: 10 s
+
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
 
     depends_on:
       localstack:
         condition: service_healthy
       postgres:
         condition: service_healthy
+      checkpoint-init:
+        condition: service_completed_successfully
 
   # ==========================================================
   # APACHE FLINK - TASKMANAGER
@@ -122,15 +153,33 @@ services:
       # Credenciales ficticias, exclusivas del entorno emulado.
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
-      AWS_REGION: us-east-1
-      AWS_DEFAULT_REGION: us-east-1
+      AWS_REGION: ${KINESIS_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${KINESIS_REGION:-us-east-1}
       POSTGRES_USER: ${CATALOG_DB_USER:?Usuario catalogo requerido}
       POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:?Password catalogo requerido}
+      # Configuracion compartida por los procesos Flink.
+      FLINK_LOCALSTACK_ENDPOINT: http://localstack:4566
+      FLINK_WAREHOUSE_URI: ${FLINK_WAREHOUSE_URI:-s3://lakehouse/warehouse}
+      FLINK_CATALOG_NAME: ${FLINK_CATALOG_NAME:-jdbc_catalog}
+      FLINK_ICEBERG_DATABASE: ${FLINK_ICEBERG_DATABASE:-lakehouse_db}
+      FLINK_ICEBERG_TABLE: ${FLINK_ICEBERG_TABLE:-transaction_metrics}
+      FLINK_CATALOG_JDBC_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_DB:?POSTGRES_DB es obligatorio}"
+      FLINK_PARALLELISM: ${FLINK_PARALLELISM:-1}
+      FLINK_SINK_PARALLELISM: ${FLINK_SINK_PARALLELISM:-1}
 
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 2
-        parallelism.default: 1
+        parallelism.default: ${FLINK_PARALLELISM:-1}
+        execution.checkpointing.storage: filesystem
+        execution.checkpointing.dir: file:///opt/flink/checkpoints
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+        restart-strategy.type: fixed-delay
+        restart-strategy.fixed-delay.attempts: 3
+        restart-strategy.fixed-delay.delay: 10 s
+
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
 
     depends_on:
       - jobmanager
@@ -144,3 +193,5 @@ volumes:
   localstack_data:
   # Datos PostgreSQL persistentes dentro del proyecto correspondiente.
   postgres_data:
+  # Checkpoints compartidos dentro del mismo proyecto Docker.
+  flink_checkpoints:

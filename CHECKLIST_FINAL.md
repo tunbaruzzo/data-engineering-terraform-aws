@@ -5,6 +5,7 @@
 - Curso: Data Engineering
 - Rama: feature/capstone-realtime
 - Commit base: 9b1739c104b5c42a6b5a646e4ec95a749d0c5d3f
+- Último commit publicado: 18ab283 (fix(firehose): parameterize Bronze date prefixes by environment)
 - Entorno: LocalStack, Flink, PostgreSQL y DuckDB
 - Despliegue real en AWS: fuera del alcance
 
@@ -18,7 +19,22 @@ Orden de trabajo: asegurar los [O] y sus dependencias; luego los [R]; finalmente
 
 No marcar un criterio global como cumplido hasta contar con su evidencia de aceptación. Las validaciones estructurales no sustituyen las funcionales. Las referencias repetidas entre criterios y fases son trazabilidad, no tareas independientes.
 
-Estado de partida: cierre de 1.3.8.4. La reorganización y sus pruebas estructurales están validadas; el primer commit y la publicación del Capstone aún están pendientes. No iniciar 1.4 hasta cerrar 1.3.
+### Estados de avance
+
+| Estado | Significado |
+| ------ | ----------- |
+| PENDIENTE | Sin implementación suficiente para el requisito. |
+| EN CURSO | Implementación parcial o con cambios locales sin commit. |
+| IMPLEMENTADO | El código o la configuración existen; no se ejecutaron en el Capstone. |
+| COMPILADO | Implementado y compilado o validado estáticamente; sin ejecución funcional. |
+| VALIDADO-HIST | Validado en una pre-entrega; reutilizable, pero no sustituye la aceptación del Capstone. |
+| VALIDADO-CAPSTONE | Ejecutado y verificado en un laboratorio del Capstone; sujeto a la validación integral de 1.7. |
+
+Casillas: en las fases 1.1 a 1.9, `[x]` indica VALIDADO-CAPSTONE o tarea cerrada. Los criterios globales CA/CE permanecen `[ ]` hasta la auditoría integral 1.7, aunque tengan avances registrados.
+
+Laboratorios referidos: **L4568** = `data-engineering-capstone-final` (principal: LocalStack 4568, PostgreSQL 5433, Flink UI 8081); **L4569** = `data-engineering-capstone-rebuild` (reconstrucción independiente: LocalStack 4569; solo se inició LocalStack); **gen3** = `data-engineering-capstone-gen3` (nueva generación, puertos 4570/5435/8083; desplegada el 08/12/2026 en 1.5.3.B.2 y activa al cierre del bloque).
+
+Estado de partida histórico: cierre de 1.3.8.4 (1.3 cerrado y publicado en 80f25f4/93737af). Estado vigente: ver sección 7.
 
 ---
 
@@ -28,34 +44,34 @@ Estado de partida: cierre de 1.3.8.4. La reorganización y sus pruebas estructur
 
 Terraform debe desplegar desde cero, sin intervenciones manuales sobre recursos, la infraestructura que corre en LocalStack.
 
-- [ ] [O] Networking.
-- [ ] [O] IAM.
-- [ ] [O] S3.
-- [ ] [O] Kinesis.
-- [ ] [O] Firehose, con entrega de datos crudos a S3.
-- [ ] [O] Backend remoto reproducible.
-- [ ] [O] Despliegue mediante tflocal apply.
-- [ ] [O] Managed Flink definido y validado en Terraform.
-- [ ] [O] Glue Catalog definido y validado en Terraform.
-- [ ] [O] Redshift Serverless definido y validado en Terraform.
+- [ ] [O] Networking. — VALIDADO-CAPSTONE (L4568 y L4569; ver 1.4).
+- [ ] [O] IAM. — VALIDADO-CAPSTONE (L4568 y L4569); auditoría de mínimo privilegio pendiente (CA05).
+- [ ] [O] S3. — VALIDADO-CAPSTONE (L4568 y L4569).
+- [ ] [O] Kinesis. — VALIDADO-CAPSTONE (2 shards, retención 24 h).
+- [ ] [O] Firehose, con entrega de datos crudos a S3. — VALIDADO-CAPSTONE solo en L4569 (6/6 y 1/1 con prefijo final); corrección no trasladada a L4568.
+- [ ] [O] Backend remoto reproducible. — VALIDADO-CAPSTONE (bootstrap 4/4, use_lockfile, locking concurrente).
+- [ ] [O] Despliegue mediante tflocal apply. — PENDIENTE. Los apply auditados usaron el override generado por tflocal y luego `terraform apply` sobre un plan guardado; falta la invocación literal de `tflocal apply` desde un clon limpio.
+- [ ] [O] Managed Flink definido y validado en Terraform. — EN CURSO: definido como PyFlink/ZIP histórico; adaptación al JAR Java pendiente.
+- [ ] [O] Glue Catalog definido y validado en Terraform. — COMPILADO (validate base en 1.3); validación definitiva pendiente.
+- [ ] [O] Redshift Serverless definido y validado en Terraform. — VALIDADO-HIST (validate en Pre-entrega 06, evidencia 36); revisión de red/AZ y validate definitivo pendientes.
 
-Evidencias: pendientes de auditoría final.
+Evidencias: pendientes de auditoría final. Capturas de ejecución del Capstone (05k–05n) conservadas externamente; existencia física pendiente de verificar.
 
 ### CA02 - Consistencia de Datos
 
 Demostrar que los eventos llegan con la misma semántica al Lakehouse Iceberg y a PostgreSQL.
 
-- [ ] [O] Productor de eventos sintéticos.
-- [ ] [R] Contrato de eventos compartido.
-- [ ] [O] Procesamiento de ambos shards.
-- [ ] [O] Persistencia en Iceberg.
-- [ ] [O] Persistencia en PostgreSQL.
-- [ ] [O] Vista materializada actualizada.
-- [ ] [O] Consulta DuckDB sobre Iceberg con evidencia.
-- [ ] [O] Validación cruzada de métricas.
-- [ ] [O] Idempotencia del consumidor PostgreSQL.
-- [ ] [O] Idempotencia de la rama Iceberg (sink y recuperación) y coherencia analítica ante duplicados.
-- [ ] [O] Gestión coherente de eventos inválidos (se implementa y prueba en 1.6; aceptación en 1.7).
+- [ ] [O] Productor de eventos sintéticos. — EN CURSO: `producer/producer_local_test.py` restringido a LocalStack; `producer/producer_flink.py` publica a un stream AWS fijo sin endpoint (no ejecutar). Productor oficial pendiente.
+- [ ] [R] Contrato de eventos compartido. — PENDIENTE: el consumidor importa `validate_event` desde `producer/producer_flink.py` mediante `sys.path`; no existe `common/`.
+- [ ] [O] Procesamiento de ambos shards. — VALIDADO-HIST en el consumidor (Pre-entrega 06, evidencias 32–35); Flink y Firehose en el Capstone pendientes con el mismo lote.
+- [ ] [O] Persistencia en Iceberg. — VALIDADO-HIST (Pre-entregas 05/06); pendiente en el Capstone.
+- [ ] [O] Persistencia en PostgreSQL. — VALIDADO-HIST (Pre-entrega 06); pendiente en el Capstone.
+- [ ] [O] Vista materializada actualizada. — VALIDADO-HIST (Pre-entrega 06, evidencias 25–27); pendiente en el Capstone. F06-04: demostrar un refresco posterior a la llegada de nuevos registros.
+- [ ] [O] Consulta DuckDB sobre Iceberg con evidencia. — VALIDADO-HIST (evidencias 05/19, 06/19 y 06/30); scripts con endpoint `localhost:4566` fijo.
+- [ ] [O] Validación cruzada de métricas. — IMPLEMENTADO parcialmente (`sql/validation/consistency.sql`); generalización pendiente (1.6).
+- [ ] [O] Idempotencia del consumidor PostgreSQL. — VALIDADO-HIST (evidencias 06/24, 06/35 y 06/43); revalidación integral pendiente. `ON CONFLICT DO NOTHING` por sí solo no prueba la consistencia integral.
+- [ ] [O] Idempotencia de la rama Iceberg (sink y recuperación) y coherencia analítica ante duplicados. — PENDIENTE: Flink no propaga `transaction_id` ni deduplica; el modo EXACTLY_ONCE de checkpoints no cubre duplicados de origen.
+- [ ] [O] Gestión coherente de eventos inválidos (se implementa y prueba en 1.6; aceptación en 1.7). — PENDIENTE: la tabla `analytics.kinesis_rejected_events` y su GRANT existen en `sql/preentrega06.sql`, pero ningún componente inserta en ella; el consumidor lanza `ValueError` y aborta la corrida ante un evento inválido. F06-04: conectar efectivamente la tabla.
 
 Evidencias: pendientes de auditoría final.
 
@@ -63,13 +79,13 @@ Evidencias: pendientes de auditoría final.
 
 Procesamiento basado en Event Time y gestión de retrasos mediante Watermarks configurados.
 
-- [ ] [O] Event Time.
-- [ ] [O] Ventanas temporales.
-- [ ] [O] Watermarks parametrizados.
-- [ ] [O] Prueba con eventos fuera de orden.
-- [ ] [O] Política de eventos demasiado tardíos y conciliación coherente.
-- [ ] [R] Persistencia separada de eventos tardíos en Iceberg.
-- [ ] [O] Consistencia temporal entre ambas ramas.
+- [ ] [O] Event Time. — IMPLEMENTADO y VALIDADO-HIST (Pre-entregas 04/05).
+- [ ] [O] Ventanas temporales. — IMPLEMENTADO (tumbling 60 s por `eventType`); VALIDADO-HIST.
+- [ ] [O] Watermarks parametrizados. — PENDIENTE: ventana (60 s), desorden (10 s) e idleness (30 s) son constantes en `LakehouseJob.java`.
+- [ ] [O] Prueba con eventos fuera de orden. — PENDIENTE en el Capstone.
+- [ ] [O] Política de eventos demasiado tardíos y conciliación coherente. — PENDIENTE (no hay side output ni allowed lateness).
+- [ ] [R] Persistencia separada de eventos tardíos en Iceberg. — PENDIENTE.
+- [ ] [O] Consistencia temporal entre ambas ramas. — PENDIENTE.
 
 Evidencias: pendientes de auditoría final.
 
@@ -77,15 +93,15 @@ Evidencias: pendientes de auditoría final.
 
 Evidencias de salud y actualización del sistema.
 
-- [ ] [O] Lag de ingesta (llegada a Kinesis hasta inserción analítica).
-- [ ] [O] Columna arrival_timestamp actualizada, con captura PostgreSQL.
-- [ ] [O] Checkpoints exitosos en Flink.
-- [ ] [O] Flink Web UI sin excepciones, con captura de ejecución saludable y checkpoints.
-- [ ] [O] Freshness de la capa analítica.
-- [ ] [O] Latencia end-to-end diferenciada del lag de ingesta.
-- [ ] [R] Último refresco de la vista materializada.
-- [ ] [R] Detección de retrasos del consumidor.
-- [ ] [O] Análisis de saturación de shards, diferenciando mediciones locales de límites AWS.
+- [ ] [O] Lag de ingesta (llegada a Kinesis hasta inserción analítica). — VALIDADO-HIST (evidencia 06/28); pendiente en el Capstone.
+- [ ] [O] Columna arrival_timestamp actualizada, con captura PostgreSQL. — IMPLEMENTADO (`approximate_arrival_timestamp`); VALIDADO-HIST; captura del Capstone pendiente.
+- [ ] [O] Checkpoints exitosos en Flink. — VALIDADO-HIST (evidencias 05/16 y 06/16); configuración persistente del Capstone sin commit y sin checkpoint del job final.
+- [ ] [O] Flink Web UI sin excepciones, con captura de ejecución saludable y checkpoints. — PENDIENTE.
+- [ ] [O] Freshness de la capa analítica. — VALIDADO-HIST (evidencia 06/29); pendiente en el Capstone.
+- [ ] [O] Latencia end-to-end diferenciada del lag de ingesta. — PENDIENTE.
+- [ ] [R] Último refresco de la vista materializada. — PENDIENTE.
+- [ ] [R] Detección de retrasos del consumidor. — PENDIENTE (relacionado con F06-05: monitoreo de errores del consumidor continuo).
+- [ ] [O] Análisis de saturación de shards, diferenciando mediciones locales de límites AWS. — PENDIENTE.
 
 Evidencias: pendientes de auditoría final.
 
@@ -93,15 +109,15 @@ Evidencias: pendientes de auditoría final.
 
 Aplicación estricta de IAM y roles de base de datos.
 
-- [ ] [O] Políticas IAM de mínimo privilegio.
-- [ ] [O] Auditoría de permisos comodín y eliminación de comodines sobre recursos de producción conforme a la consigna.
-- [ ] [O] Roles PostgreSQL diferenciados.
-- [ ] [O] Credenciales mediante configuración externa.
-- [ ] [O] Exclusión de secretos del repositorio.
-- [ ] [O] Exclusión de estados Terraform sensibles.
-- [ ] [O] Parametrización de endpoints.
-- [ ] [O] Parametrización de nombres de recursos.
-- [ ] [O] Parametrización de identificadores de cuenta.
+- [ ] [O] Políticas IAM de mínimo privilegio. — PENDIENTE. F06-01: reducir o justificar los permisos adicionales del consumidor.
+- [ ] [O] Auditoría de permisos comodín y eliminación de comodines sobre recursos de producción conforme a la consigna. — PENDIENTE. Recuento actual (08/12): 5 `Resource = "*"` (`environments/dev/athena_query_iam.tf:77`; `environments/dev/flink_management_iam.tf:34, 71, 116`; `modules/redshift/iam.tf:118`). Difiere de los seis registrados en 1.4; conciliar. F06-01: `kinesis:ListStreams` con `resources = ["*"]` (sid `KinesisListStreams`, `modules/redshift/iam.tf:118`): eliminar si no se usa; si es necesaria, justificar su alcance con la Service Authorization Reference.
+- [ ] [O] Roles PostgreSQL diferenciados. — VALIDADO-HIST (ocho roles; evidencias 06/06–06/10 y 06/41); revalidación integral pendiente. F06-06: matriz de permisos esperados por rol y verificación de privilegios efectivos con pruebas positivas y negativas. F06-02: comentar los bloques de privilegios del SQL.
+- [ ] [O] Credenciales mediante configuración externa. — IMPLEMENTADO (`.env` ignorado, `required_env` en Python, `requiredEnv` en Java, `:?` en Compose).
+- [ ] [O] Exclusión de secretos del repositorio. — EN CURSO: auditoría por nombre en 1.3; auditoría de contenido pendiente.
+- [ ] [O] Exclusión de estados Terraform sensibles. — IMPLEMENTADO: estados y planes privados fuera del repositorio; verificación final pendiente.
+- [ ] [O] Parametrización de endpoints. — EN CURSO: Terraform local usa `var.localstack_endpoint`; Java usa variable de entorno con guarda interna `http://localstack:4566`; consumidor y `producer_local_test.py` aceptan solo el puerto 4566 del host; `app/query_iceberg.py`, `app/query_integrated.py` y `tests/tools/producer_lakehouse_fixed_shard.py` fijan `localhost:4566`; `backend.local.hcl` versionado apunta a 4566 (el script de despliegue genera su propio archivo).
+- [ ] [O] Parametrización de nombres de recursos. — EN CURSO: Terraform y Flink parametrizados; `producer_flink.py` fija región y stream.
+- [ ] [O] Parametrización de identificadores de cuenta. — IMPLEMENTADO (backend dev con configuración parcial sin Account ID, 64d7ccb).
 
 Evidencias: pendientes de auditoría final.
 
@@ -111,36 +127,36 @@ Evidencias: pendientes de auditoría final.
 
 ### CE01 - Completitud
 
-- [ ] [O] Servicios requeridos ejecutados localmente.
-- [ ] [O] Servicios exclusivos de AWS definidos en Terraform.
-- [ ] [O] Estructura de repositorio conforme a la consigna.
+- [ ] [O] Servicios requeridos ejecutados localmente. — VALIDADO-HIST por componente; ejecución conjunta en el Capstone pendiente.
+- [ ] [O] Servicios exclusivos de AWS definidos en Terraform. — EN CURSO (Managed Flink pendiente de adaptar a Java).
+- [ ] [O] Estructura de repositorio conforme a la consigna. — VALIDADO-CAPSTONE estructuralmente (1.3).
 
 ### CE02 - Funcionalidad
 
-- [ ] [O] Pipeline end-to-end demostrado.
-- [ ] [O] Evidencias coherentes de una misma ejecución.
-- [ ] [O] Consistencia entre Lakehouse y capa analítica.
-- [ ] [O] Reproducción desde un entorno limpio.
+- [ ] [O] Pipeline end-to-end demostrado. — PENDIENTE.
+- [ ] [O] Evidencias coherentes de una misma ejecución. — PENDIENTE.
+- [ ] [O] Consistencia entre Lakehouse y capa analítica. — PENDIENTE.
+- [ ] [O] Reproducción desde un entorno limpio. — EN CURSO: reconstrucción automatizada de infraestructura validada (L4569); clon limpio completo pendiente.
 
 ### CE03 - Calidad de IaC
 
-- [ ] [O] Infraestructura organizada mediante módulos.
-- [ ] [O] Backend remoto correctamente configurado.
-- [ ] [O] Variables y outputs.
-- [ ] [O] Dependencias correctamente definidas.
-- [ ] [O] Terraform validate exitoso.
-- [ ] [O] Ciclo de vida de infraestructura documentado.
+- [ ] [O] Infraestructura organizada mediante módulos. — VALIDADO-CAPSTONE (entorno local con módulos network, storage, identity y kinesis).
+- [ ] [O] Backend remoto correctamente configurado. — VALIDADO-CAPSTONE (local); AWS por configuración parcial, solo validación estática.
+- [ ] [O] Variables y outputs. — IMPLEMENTADO; revisión definitiva pendiente.
+- [ ] [O] Dependencias correctamente definidas. — VALIDADO-CAPSTONE (25/25 recursos, idempotencia con 0 cambios).
+- [ ] [O] Terraform validate exitoso. — EN CURSO: validate base AWS en 1.3; validate definitivo pendiente.
+- [ ] [O] Ciclo de vida de infraestructura documentado. — PENDIENTE.
 
 ### CE04 - Rigor Técnico
 
-- [ ] [O] Análisis de backpressure.
-- [ ] [O] Semántica exactly-once y sus límites.
-- [ ] [O] Estrategia de recuperación del estado de Flink.
-- [ ] [O] Recuperación del consumidor PostgreSQL e idempotencia del sink.
-- [ ] [O] Análisis de saturación de shards.
-- [ ] [O] Justificación del dimensionamiento.
-- [ ] [O] Análisis de trade-offs y costos.
-- [ ] [O] Plan de migración a AWS.
+- [ ] [O] Análisis de backpressure. — PENDIENTE.
+- [ ] [O] Semántica exactly-once y sus límites. — PENDIENTE.
+- [ ] [O] Estrategia de recuperación del estado de Flink. — EN CURSO: configuración sin commit; sin prueba de recuperación real.
+- [ ] [O] Recuperación del consumidor PostgreSQL e idempotencia del sink. — VALIDADO-HIST (evidencias 06/23, 06/31 y 06/43); revalidación pendiente.
+- [ ] [O] Análisis de saturación de shards. — PENDIENTE.
+- [ ] [O] Justificación del dimensionamiento. — PENDIENTE.
+- [ ] [O] Análisis de trade-offs y costos. — PENDIENTE.
+- [ ] [O] Plan de migración a AWS. — PENDIENTE.
 
 ---
 
@@ -159,7 +175,7 @@ Evidencias: pendientes de auditoría final.
 - [x] [R] Auditoría Git local.
 - [x] [R] Verificación del commit remoto.
 - [x] [R] Creación de feature/capstone-realtime.
-- [x] [R] Conservación de los tres stashes anteriores.
+- [x] [R] Conservación de los tres stashes anteriores. — Reverificado el 08/12/2026.
 - [x] [R] Conservación de las ramas anteriores.
 - [x] [R] Creación y validación inicial de CHECKLIST_FINAL.md.
 - [x] [R] Inventario técnico del repositorio.
@@ -194,7 +210,7 @@ Evidencia: 01.
 - [x] [O] Validación efectiva de imports: 3/3, sin ejecutar main() y con bloqueo de red.
 - [x] [O] Validación de Docker Compose y de archivos SQL montados.
 - [x] [O] Compilación Maven desde flink-app/.
-- [x] [O] Verificación de LakehouseJob.class en flink-app/target/lakehouse-local.jar (162382933 bytes); JAR ignorado por Git.
+- [x] [O] Verificación de LakehouseJob.class en flink-app/target/lakehouse-local.jar (162382933 bytes); JAR ignorado por Git. — Cifra de 1.3; el build vigente se registra en 1.5.
 - [x] [O] Terraform init sin backend remoto.
 - [x] [O] Terraform validate de la configuración AWS base.
 - [x] [O] Auditoría de archivos sensibles por nombre y artefactos generados; 18/18 rutas de exclusión verificadas. Auditoría de contenido pendiente en 1.4.
@@ -206,9 +222,9 @@ Evidencia: 01.
 - [x] [O] Guardar y verificar esta versión priorizada de CHECKLIST_FINAL.md, con las evidencias 01 y 02 registradas.
 - [x] [O] Incorporar el archivo mediante git add -- CHECKLIST_FINAL.md y validar el stage definitivo con git diff --cached --check; comprobar ausencia de cambios y archivos nuevos fuera del stage, rama correcta y tres stashes intactos.
 - [x] [O] Revisar coherencia del README transitorio y del checklist; actualizar únicamente el estado comprobado, sin reescribir el README definitivo.
-- [x] [O] Realizar el primer commit estructural del Capstone.
+- [x] [O] Realizar el primer commit estructural del Capstone. — 80f25f4.
 - [x] [O] Publicar feature/capstone-realtime en GitHub.
-- [x] [O] Verificar sincronización local/remota y registrar el hash del commit estructural. Cerrar 1.3 únicamente después de esta comprobación.
+- [x] [O] Verificar sincronización local/remota y registrar el hash del commit estructural. Cerrar 1.3 únicamente después de esta comprobación. — 80f25f4 y 93737af.
 
 Evidencias: 01 y 02.
 
@@ -216,84 +232,89 @@ Criterios asociados: CA01, CE01, CE03. Las validaciones de este bloque son estru
 
 ### 1.4 - Infraestructura y seguridad
 
+Commits: fbba513, fdec6cd, 339f2a7, 64d7ccb, 203582d, 18ab283.
+
 #### Infraestructura local
 
-- [ ] [O] Creación de terraform/environments/local/ y reutilización de módulos.
-- [ ] [O] Networking local.
-- [ ] [O] IAM local.
-- [ ] [O] S3 local.
-- [ ] [O] Kinesis local.
-- [ ] [O] Firehose local y comprobación de persistencia de datos crudos.
-- [ ] [O] Configuración externa del provider LocalStack y aislamiento respecto de AWS real.
-- [ ] [O] Parametrización de cantidad de shards, retención y paralelismo en IaC y/o configuración externa correspondiente; valores efectivos coherentes con el DAAT.
+- [x] [O] Creación de terraform/environments/local/ y reutilización de módulos. — VALIDADO-CAPSTONE (339f2a7).
+- [x] [O] Networking local. — VALIDADO-CAPSTONE: 25/25 recursos, verificación API y estado respaldado (L4568; reconstrucción automatizada en L4569). Reproducido en gen3 el 08/12/2026: 25/25, plan auditado SHA256 `63512FEED97620D33D8114111410E4243E212701D8314AB7F4D8823154409B89` (25 creaciones, 0 modificaciones, 0 eliminaciones), idempotencia 0 cambios; VPC 10.0.0.0/16, 2 subredes privadas (us-east-1a/1b) sin IP pública, endpoint S3 Gateway, sin Internet Gateway.
+- [x] [O] IAM local. — VALIDADO-CAPSTONE (mismo despliegue); la auditoría de mínimo privilegio sigue en "Calidad y seguridad IaC".
+- [x] [O] S3 local. — VALIDADO-CAPSTONE (bucket `lakehouse`).
+- [x] [O] Kinesis local. — VALIDADO-CAPSTONE (`data-engineering-local-stream`, 2 shards, retención 24 h).
+- [x] [O] Firehose local y comprobación de persistencia de datos crudos. — VALIDADO-CAPSTONE en L4569: 6/6 eventos (3 por shard), 0 faltantes, 0 duplicados observados, 2 objetos; con el prefijo literal inicial. Tras 18ab283 (`firehose_hive_date_prefix`; local `bronze/ingesta/`): apply con solo actualización de Firehose y 1/1 evento en `bronze/ingesta/yyyy/MM/dd/HH/`. Limitaciones: corrección no trasladada a L4568; `error_output_prefix` aún usa expresiones (revisar antes de modificar); pruebas Bronze reproducibles no versionadas; claves antiguas conservadas sin migración; no extrapolar rendimiento ni exactly-once. gen3 (08/12/2026): Firehose ACTIVE con prefijo `bronze/ingesta/` desde el primer apply; solo configuración verificada, 0 objetos en Bronze (sin eventos enviados); entrega pendiente con el lote común.
+- [x] [O] Configuración externa del provider LocalStack y aislamiento respecto de AWS real. — VALIDADO-CAPSTONE: endpoints explícitos auditados, credenciales ficticias y protecciones en los scripts de 203582d.
+- [ ] [O] Parametrización de cantidad de shards, retención y paralelismo en IaC y/o configuración externa correspondiente; valores efectivos coherentes con el DAAT. — EN CURSO: shards y retención parametrizados y validados; paralelismo Flink parametrizado por entorno (cambios sin commit); coherencia con el DAAT pendiente.
 
 #### Backend remoto
 
-- [ ] [O] Backend remoto y bootstrap reproducible.
-- [ ] [O] Eliminación del Account ID fijo del backend y configuración externa.
-- [ ] [R] Evaluación de compatibilidad de use_lockfile y transición desde DynamoDB, incluyendo bootstrap.
-- [ ] [O] Verificar conservación de estados históricos; no migrar ni eliminar recursos existentes.
+- [x] [O] Backend remoto y bootstrap reproducible. — VALIDADO-CAPSTONE: bootstrap 4/4 recursos, versionado, AES256 y bloqueo público. Reproducido en gen3 el 08/12/2026 (plan 4 CREATE, SHA256 `55E4BF814AAFB72AA8DACC7AC76B0D7D57C7DAE2BA67EC6BAA21395501E2D75F`; backend validado y vacío).
+- [ ] [O] Eliminación del Account ID fijo del backend y configuración externa. — IMPLEMENTADO (64d7ccb, configuración parcial); verificar en la auditoría de secretos.
+- [x] [R] Evaluación de compatibilidad de use_lockfile y transición desde DynamoDB, incluyendo bootstrap. — VALIDADO-CAPSTONE: prueba de locking concurrente con `use_lockfile`; documentar la transición en el DAAT.
+- [x] [O] Verificar conservación de estados históricos; no migrar ni eliminar recursos existentes. — Reverificado el 08/12/2026: carpetas de ejecución de L4568 y L4569, volúmenes y contenedores históricos conservados. Control permanente.
 
 #### Infraestructura AWS
 
-- [ ] [O] Parametrización de nombres de recursos e identificadores de cuenta.
-- [ ] [O] Variables, outputs y dependencias entre módulos.
-- [ ] [O] Adaptación del artefacto y configuración Managed Flink al job Java.
-- [ ] [O] Validación Managed Flink.
-- [ ] [O] Validación Glue Catalog.
-- [ ] [O] Validación Redshift Serverless.
-- [ ] [O] Verificar en documentación oficial vigente la red de Redshift Serverless según región, Enhanced VPC Routing (EVR), AZ compatibles, subredes e IP libres; partir de las dos subredes privadas existentes y agregar una tercera en una tercera AZ únicamente si corresponde. No asumir que tres AZ son siempre obligatorias ni afectar estados anteriores.
-- [ ] [R] Diseñar una tercera subred privada parametrizable para facilitar una futura configuración con EVR, si no es ya necesaria.
-- [ ] [O] Permisos y diseño de Streaming Ingestion desde Kinesis.
-- [ ] [O] Terraform validate de la arquitectura AWS definitiva, sin despliegue real.
+- [ ] [O] Parametrización de nombres de recursos e identificadores de cuenta. — EN CURSO (Terraform parametrizado; revisión definitiva pendiente).
+- [ ] [O] Variables, outputs y dependencias entre módulos. — IMPLEMENTADO; revisión definitiva pendiente.
+- [ ] [O] Adaptación del artefacto y configuración Managed Flink al job Java. — PENDIENTE: `modules/flink/main.tf` usa ZIP con `main.py` y `pyflink-dependencies.jar`; `environments/dev/flink_artifact.tf` publica `application.zip`.
+- [ ] [O] Validación Managed Flink. — PENDIENTE (depende del punto anterior).
+- [ ] [O] Validación Glue Catalog. — COMPILADO (validate base en 1.3); definitivo pendiente.
+- [ ] [O] Validación Redshift Serverless. — VALIDADO-HIST (Pre-entrega 06, evidencia 36); definitivo pendiente.
+- [ ] [O] Verificar en documentación oficial vigente la red de Redshift Serverless según región, Enhanced VPC Routing (EVR), AZ compatibles, subredes e IP libres; partir de las dos subredes privadas existentes y agregar una tercera en una tercera AZ únicamente si corresponde. No asumir que tres AZ son siempre obligatorias ni afectar estados anteriores. — PENDIENTE.
+- [ ] [R] Diseñar una tercera subred privada parametrizable para facilitar una futura configuración con EVR, si no es ya necesaria. — PENDIENTE.
+- [ ] [O] Permisos y diseño de Streaming Ingestion desde Kinesis. — VALIDADO-HIST (definición en Pre-entrega 06); incluye un comodín a auditar (`modules/redshift/iam.tf:118`, F06-01).
+- [ ] [O] Terraform validate de la arquitectura AWS definitiva, sin despliegue real. — PENDIENTE. F06-08: el corrector recomienda un plan controlado y comprobaciones reales de conectividad, Glue, S3, KMS y Streaming Ingestion antes de habilitar AWS; por las restricciones del proyecto solo se realiza validación estática y local, y las verificaciones AWS pendientes se documentan en el DAAT (ver 1.8, Limitaciones).
 
 #### Calidad y seguridad IaC
 
-- [ ] [R] Corregir formato Terraform preexistente en modules/flink/main.tf y modules/kinesis/{alarms,iam,main}.tf, bajo terraform/; terraform fmt -check en commit separado.
-- [ ] [D] Actualización de comentarios con rutas anteriores en main.tf y backend.tf.
-- [ ] [O] Auditoría de los seis Resource = "*" detectados y de otros comodines que aparezcan; distinguir políticas de despliegue de roles del pipeline.
-- [ ] [O] Eliminar permisos innecesarios, restringir ARN de recursos de producción y usar acciones explícitas.
-- [ ] [O] Verificar cada acción contra AWS Service Authorization Reference; eliminar acciones no requeridas que obliguen a un comodín. Si alguna imprescindible no admite ARN, documentar la limitación, condiciones disponibles y la posible incompatibilidad con la consigna; no declarar CA05 cumplido automáticamente.
-- [ ] [O] Auditoría de secretos dentro del código y verificación de mínimo privilegio.
+- [ ] [R] Corregir formato Terraform preexistente en modules/flink/main.tf y modules/kinesis/{alarms,iam,main}.tf, bajo terraform/; terraform fmt -check en commit separado. — IMPLEMENTADO (fbba513); confirmar `terraform fmt -check` en la auditoría.
+- [ ] [D] Actualización de comentarios con rutas anteriores en main.tf y backend.tf. — PENDIENTE.
+- [ ] [O] Auditoría de los seis Resource = "*" detectados y de otros comodines que aparezcan; distinguir políticas de despliegue de roles del pipeline. — PENDIENTE; recuento actual de 5 (ver CA05). Incluye F06-01.
+- [ ] [O] Eliminar permisos innecesarios, restringir ARN de recursos de producción y usar acciones explícitas. — PENDIENTE (F06-01).
+- [ ] [O] Verificar cada acción contra AWS Service Authorization Reference; eliminar acciones no requeridas que obliguen a un comodín. Si alguna imprescindible no admite ARN, documentar la limitación, condiciones disponibles y la posible incompatibilidad con la consigna; no declarar CA05 cumplido automáticamente. — PENDIENTE.
+- [ ] [O] Auditoría de secretos dentro del código y verificación de mínimo privilegio. — PENDIENTE.
+- [ ] [R] Modo de despliegue local en dos fases: generar y auditar el plan guardado, detenerse para revisión humana (recursos, acciones, endpoints, SHA256) y aplicar ese mismo plan en una invocación posterior que verifique el hash. — PENDIENTE (registrado en 1.5.3.B.2; no implementado). Hoy `Deploy-CapstoneInfrastructure.ps1` audita y aplica en una sola ejecución.
 
 Criterios asociados: CA01, CA05, CE01, CE03.
 
 ### 1.5 - Docker y servicios continuos
 
+Avance registrado: 1.5.3.B.0 (inspección de solo lectura) cerrado el 08/12/2026. 1.5.3.B.1 (`scripts/Submit-CapstoneFlinkJob.ps1`) IMPLEMENTADO con validación estática y negativa el 08/12/2026, con revisión posterior de submits ambiguos (detalle en la sección 7). 1.5.3.B.2 (reconstrucción gen3) COMPLETADO el 08/12/2026: bootstrap, despliegue modular 25/25 con idempotencia, PostgreSQL, JobManager y TaskManager iniciados y verificados, submit en modo Plan sin bloqueos (sección 7). 1.5.3.B.3 (registro de intención y submit real) COMPLETADO el 08/12/2026: job `362d87f83680ff11fb4b86498d57243d` RUNNING en gen3, primer checkpoint completado y submit idempotente comprobado (sección 7). Siguiente: consolidar el hito Flink (commit autorizado) y preparar el productor auditado para 4570.
+
 #### Configuración de servicios
 
-- [ ] [O] Fijar versiones de imágenes para la reproducción desde cero, incluyendo sustitución de latest de LocalStack por una versión compatible y probada.
-- [ ] [O] Parametrización de LakehouseJob.java: endpoints, región, stream, buckets y conexiones PostgreSQL; sincronizar paralelismo con 1.4.
-- [ ] [O] Actualización de .env.example sin secretos.
-- [ ] [O] Consumidor continuo y mecanismo reproducible de refresco de la vista materializada.
-- [ ] [R] Automatización del refresco de la vista materializada.
-- [ ] [O] Configuración persistente de checkpoints de Flink y mecanismo de recuperación del estado (ubicación, estrategia de reinicio y restauración al recrear el job).
-- [ ] [O] Comunicaciones internas entre servicios, dependencias y controles de disponibilidad.
-- [ ] [O] Mecanismo reproducible de compilación y submit del job de Flink mediante script documentado o servicio de submit, después de docker compose up y de la infraestructura lista; no depender exclusivamente de copia y ejecución manual del JAR.
-- [ ] [R] Mejorar el mecanismo de submit para que sea idempotente y evite duplicar jobs.
+- [ ] [O] Fijar versiones de imágenes para la reproducción desde cero, incluyendo sustitución de latest de LocalStack por una versión compatible y probada. — EN CURSO: LocalStack fijado por digest y probado (203582d); Flink `1.20.5-scala_2.12-java11`; PostgreSQL `16-alpine` es un tag flotante de versión menor (evaluar fijarlo).
+- [ ] [O] Parametrización de LakehouseJob.java: endpoints, región, stream, buckets y conexiones PostgreSQL; sincronizar paralelismo con 1.4. — COMPILADO, sin commit: región, warehouse, catálogo, base, tabla, URL JDBC y paralelismo por entorno; credenciales del catálogo externas; ARN por `args[0]`. JAR `flink-app/target/lakehouse-local.jar`: 162383354 bytes, generado el 05/12 a las 20:44:33, después del último cambio de fuente (20:44:02). Ejecutado en gen3 el 08/12/2026 con la configuración por entorno (job RUNNING, ARN por argumento, catálogo JDBC alcanzable al iniciar); sin eventos procesados todavía.
+- [ ] [O] Actualización de .env.example sin secretos. — EN CURSO, sin commit: seis claves `FLINK_*` agregadas. El `.env` local aún no las contiene (Compose aplica valores por defecto).
+- [ ] [O] Consumidor continuo y mecanismo reproducible de refresco de la vista materializada. — PENDIENTE: el consumidor ejecuta una sola pasada con un `GetRecords` de hasta 100 registros por shard. Refresco periódico implementado en `scripts/refresh_materialized_view.py` (VALIDADO-HIST, evidencia 06/27). F06-05: servicio continuo con reintentos, backoff, recuperación y monitoreo de errores. F06-04: refresco demostrado después de nuevos registros.
+- [ ] [R] Automatización del refresco de la vista materializada. — IMPLEMENTADO como script en bucle; no integrado como servicio.
+- [ ] [O] Configuración persistente de checkpoints de Flink y mecanismo de recuperación del estado (ubicación, estrategia de reinicio y restauración al recrear el job). — EN CURSO, sin commit: volumen `flink_checkpoints`, servicio `checkpoint-init`, almacenamiento filesystem, retención al cancelar y reinicio fixed-delay (3 intentos, 10 s). Volumen escribible desde JobManager y TaskManager en L4568 y en gen3 (08/12/2026: `flink:flink 770`, vacío; configuración efectiva verificada por REST: filesystem, `file:///opt/flink/checkpoints`, RETAIN_ON_CANCELLATION, fixed-delay 3 × 10 s). Opción `-RestoreFromCheckpoint` implementada en el script de submit (1.5.3.B.1: ruta validada, `no_claim`, sin `allowNonRestoredState`), sin ejecución funcional. Primer checkpoint del job final COMPLETADO en gen3 (1.5.3.B.3: chk-1, 112 ms, 5572 bytes, `file:/opt/flink/checkpoints/362d87f83680ff11fb4b86498d57243d/chk-1`, `_metadata` visible desde JobManager y TaskManager), en reposo y sin eventos. Restauración desde checkpoint y recuperación real pendientes (1.7).
+- [ ] [O] Comunicaciones internas entre servicios, dependencias y controles de disponibilidad. — EN CURSO: healthchecks y `depends_on` en Compose. gen3 (08/12/2026): LocalStack, PostgreSQL, JobManager y TaskManager saludables con la configuración vigente; `checkpoint-init` terminó con código 0; TaskManager registrado (2 slots); variables de endpoint y región coherentes en JobManager y TaskManager (verificado sin exponer secretos). Comunicación Flink → Kinesis/S3/PostgreSQL pendiente de la ejecución del job.
+- [ ] [O] Mecanismo reproducible de compilación y submit del job de Flink mediante script documentado o servicio de submit, después de docker compose up y de la infraestructura lista; no depender exclusivamente de copia y ejecución manual del JAR. — Submit VALIDADO-CAPSTONE en gen3 (1.5.3.B.3, sin commit); compilación integrada (`-Build`) no ejercida y compilación desde clon limpio pendiente (1.7). `scripts/Submit-CapstoneFlinkJob.ps1`, modos Plan (simulación de solo lectura, predeterminada) y Submit (registro de intención persistido, copia temporal verificada por SHA256 y `flink run -d`). Validación: parser PowerShell 5.1 y pruebas versionadas en `tests/submit/`: 20 negativas, 5 de exclusión mutua y 35 de intenciones y submits ambiguos (sección 7). Submit real en gen3 (08/12/2026): intención persistida antes de la copia, JobID `362d87f83680ff11fb4b86498d57243d`, RUNNING con todos los vértices, único job activo, registro final asociado a la intención. El JAR de 162383354 bytes se envió con la configuración REST por defecto sin error de tamaño. Modo Plan contra gen3: 13 controles en B.2 y 14 en B.3 (incluye copias temporales), sin bloqueos y sin escrituras. El riesgo de interrupción abrupta registrado en B.2 quedó mitigado por el registro de intención (limitaciones de durabilidad en la sección 7).
+- [x] [R] Mejorar el mecanismo de submit para que sea idempotente y evite duplicar jobs. — VALIDADO-CAPSTONE (1.5.3.B.3, sin commit): mutex por laboratorio validado aisladamente (5/5); reglas de no reenvío según procedencia, hash y configuración; intenciones sin resultado concluyente bloquean. Contra Flink real en gen3: una segunda invocación en modo Submit detectó el job `362d87f8…243d` con procedencia verificada, registró `ALREADY_ACTIVE_VERIFIED`, no creó intención, copia ni job; el JobID se mantuvo y siguió habiendo un único job activo. Protege frente a ejecuciones cooperativas del script, no frente a submits externos.
 
 #### Contrato de eventos
 
-- [ ] [R] Centralización de esquema y validación en common/event_schema.py; evitar dependencia del consumidor respecto del productor.
-- [ ] [O] Alineación del contrato Python con el esquema y semántica Java.
-- [ ] [D] Evaluación de imports, PYTHONPATH y empaquetado Python.
-- [ ] [R] Ampliación de pruebas unitarias del contrato.
+- [ ] [R] Centralización de esquema y validación en common/event_schema.py; evitar dependencia del consumidor respecto del productor. — PENDIENTE (dependencia vía `sys.path` vigente).
+- [ ] [O] Alineación del contrato Python con el esquema y semántica Java. — PENDIENTE.
+- [ ] [D] Evaluación de imports, PYTHONPATH y empaquetado Python. — PENDIENTE.
+- [ ] [R] Ampliación de pruebas unitarias del contrato. — PENDIENTE.
 
 #### Productor sintético
 
-- [ ] [O] Consolidación del productor oficial del Capstone.
-- [ ] [O] Generación parametrizable de cantidad y tasa de envío, conforme al dimensionamiento.
-- [ ] [O] Generación controlada de eventos duplicados, fuera de orden y demasiado tardíos (mediante productor o herramientas de prueba).
-- [ ] [O] Distribución de eventos entre ambos shards.
-- [ ] [D] Generación reproducible mediante semilla.
-- [ ] [O] Protección contra envíos accidentales a AWS real. No ejecutar producer/producer_flink.py hasta adaptar su publicación a LocalStack.
+- [ ] [O] Consolidación del productor oficial del Capstone. — PENDIENTE.
+- [ ] [O] Generación parametrizable de cantidad y tasa de envío, conforme al dimensionamiento. — PENDIENTE.
+- [ ] [O] Generación controlada de eventos duplicados, fuera de orden y demasiado tardíos (mediante productor o herramientas de prueba). — PENDIENTE.
+- [ ] [O] Distribución de eventos entre ambos shards. — VALIDADO-HIST (evidencia 06/32); en el Capstone se observaron 3 eventos por shard en Bronze (L4569).
+- [ ] [D] Generación reproducible mediante semilla. — PENDIENTE.
+- [ ] [O] Protección contra envíos accidentales a AWS real. No ejecutar producer/producer_flink.py hasta adaptar su publicación a LocalStack. — EN CURSO: `producer_local_test.py` protegido; `producer_flink.py` sigue sin endpoint (región y stream AWS fijos).
 
 #### Consultas y herramientas auxiliares
 
-- [ ] [O] Parametrización de app/query_iceberg.py y app/query_integrated.py.
-- [ ] [O] Parametrización del productor de prueba de shard fijo si se utiliza para la auditoría.
-- [ ] [O] Revisión de credenciales y endpoints locales.
-- [ ] [R] Eliminación de dependencias innecesarias entre módulos.
+- [ ] [O] Parametrización de app/query_iceberg.py y app/query_integrated.py. — PENDIENTE: endpoint S3 `localhost:4566` fijo en ambos; credenciales PostgreSQL externas en `query_integrated.py`.
+- [ ] [O] Parametrización del productor de prueba de shard fijo si se utiliza para la auditoría. — PENDIENTE (`endpoint_url` fijo).
+- [ ] [O] Revisión de credenciales y endpoints locales. — PENDIENTE: las guardas de 4566 del consumidor y del productor de prueba impiden usar gen3 (4570) sin adaptación.
+- [ ] [R] Eliminación de dependencias innecesarias entre módulos. — PENDIENTE.
 
 Criterios asociados: CA01, CA02, CA04, CA05, CE02.
 
@@ -301,65 +322,65 @@ Criterios asociados: CA01, CA02, CA04, CA05, CE02.
 
 #### Deduplicación
 
-- [ ] [O] Incorporación de transaction_id al flujo Flink y deduplicación previa a agregaciones, o mecanismo equivalente que garantice la misma semántica.
-- [ ] [R] Estado administrado por Flink, con TTL definido y justificado según retención y horizonte de replay si se usa ese diseño.
-- [ ] [O] Documentación de límites de deduplicación y distinción respecto de exactly-once ante fallos.
-- [ ] [O] Validación de idempotencia analítica y duplicados por UUID en ambas ramas.
+- [ ] [O] Incorporación de transaction_id al flujo Flink y deduplicación previa a agregaciones, o mecanismo equivalente que garantice la misma semántica. — PENDIENTE.
+- [ ] [R] Estado administrado por Flink, con TTL definido y justificado según retención y horizonte de replay si se usa ese diseño. — PENDIENTE.
+- [ ] [O] Documentación de límites de deduplicación y distinción respecto de exactly-once ante fallos. — PENDIENTE.
+- [ ] [O] Validación de idempotencia analítica y duplicados por UUID en ambas ramas. — PENDIENTE (rama PostgreSQL VALIDADO-HIST, evidencia 06/43).
 
 #### Event Time y eventos tardíos
 
-- [ ] [O] Parametrización de ventanas y Watermarks.
-- [ ] [R] Gestión de shards y fuentes inactivas (withIdleness o equivalente); comprobar que las ventanas cierren y que la reactivación no altere la semántica.
-- [ ] [O] Prueba con eventos fuera de orden.
-- [ ] [O] Política explícita de eventos demasiado tardíos, con contabilización y conciliación coherentes.
-- [ ] [R] Side output y persistencia Iceberg de late_events; definición SQL y esquema AWS correspondiente si se adopta esta solución.
-- [ ] [O] Equivalencia del esquema Java, SQL y AWS de las tablas entregadas.
-- [ ] [R] Validación ejecutable del DDL SQL alternativo de Iceberg; no agregar Spark como servicio obligatorio solo para esta prueba.
-- [ ] [O] Gestión de eventos inválidos: definir contrato, rechazo y tratamiento equivalente entre ramas; probar aquí y verificar en 1.7 para CA02.
+- [ ] [O] Parametrización de ventanas y Watermarks. — PENDIENTE (constantes en el código).
+- [ ] [R] Gestión de shards y fuentes inactivas (withIdleness o equivalente); comprobar que las ventanas cierren y que la reactivación no altere la semántica. — IMPLEMENTADO (`withIdleness` de 30 s); comprobación pendiente.
+- [ ] [O] Prueba con eventos fuera de orden. — PENDIENTE.
+- [ ] [O] Política explícita de eventos demasiado tardíos, con contabilización y conciliación coherentes. — PENDIENTE.
+- [ ] [R] Side output y persistencia Iceberg de late_events; definición SQL y esquema AWS correspondiente si se adopta esta solución. — PENDIENTE.
+- [ ] [O] Equivalencia del esquema Java, SQL y AWS de las tablas entregadas. — PENDIENTE.
+- [ ] [R] Validación ejecutable del DDL SQL alternativo de Iceberg; no agregar Spark como servicio obligatorio solo para esta prueba. — PENDIENTE.
+- [ ] [O] Gestión de eventos inválidos: definir contrato, rechazo y tratamiento equivalente entre ramas; probar aquí y verificar en 1.7 para CA02. — PENDIENTE: tabla de rechazados definida y sin uso (ver CA02); Flink solo filtra `eventType` nulo. F06-04.
 
 #### Consistencia analítica
 
-- [ ] [O] Generalización de consistency.sql a un conjunto de ventanas esperadas y cerradas; detectar ventanas faltantes sin filtrar solo las existentes en Iceberg.
-- [ ] [O] Confirmación de avance de Watermarks, cierre de ventanas, checkpoints, commits Iceberg y actualización de vista materializada antes de comparar.
-- [ ] [O] Conciliación de cantidades, importes y promedios, con alcance temporal común y tratamiento explícito de tardíos; ponderar correctamente los promedios si se agregan ventanas y evitar doble conteo.
-- [ ] [O] Detección de diferencias entre ramas y validación cruzada mediante DuckDB.
+- [ ] [O] Generalización de consistency.sql a un conjunto de ventanas esperadas y cerradas; detectar ventanas faltantes sin filtrar solo las existentes en Iceberg. — PENDIENTE. F06-02: comentar CTE, ventanas temporales UTC y tolerancias de comparación (hoy `consistency.sql` e `iceberg_metrics.sql` no tienen comentarios).
+- [ ] [O] Confirmación de avance de Watermarks, cierre de ventanas, checkpoints, commits Iceberg y actualización de vista materializada antes de comparar. — PENDIENTE.
+- [ ] [O] Conciliación de cantidades, importes y promedios, con alcance temporal común y tratamiento explícito de tardíos; ponderar correctamente los promedios si se agregan ventanas y evitar doble conteo. — PENDIENTE.
+- [ ] [O] Detección de diferencias entre ramas y validación cruzada mediante DuckDB. — PENDIENTE. Insumo para F06-07 (caso MISMATCH y grupo ausente).
 
 #### Observabilidad
 
-- [ ] [O] Medición del lag de ingesta (Kinesis a inserción analítica).
-- [ ] [O] Medición de latencia end-to-end, diferenciada del lag de ingesta.
-- [ ] [O] Consulta de Freshness.
-- [ ] [R] Registro del último refresco de la vista materializada y detección de retrasos del consumidor.
-- [ ] [O] Medición de distribución por shard para el análisis de hot shards.
+- [ ] [O] Medición del lag de ingesta (Kinesis a inserción analítica). — VALIDADO-HIST; pendiente en el Capstone.
+- [ ] [O] Medición de latencia end-to-end, diferenciada del lag de ingesta. — PENDIENTE.
+- [ ] [O] Consulta de Freshness. — VALIDADO-HIST; pendiente en el Capstone.
+- [ ] [R] Registro del último refresco de la vista materializada y detección de retrasos del consumidor. — PENDIENTE.
+- [ ] [O] Medición de distribución por shard para el análisis de hot shards. — PENDIENTE.
 
 #### Fortalecimiento de pruebas
 
-- [ ] [O] Revisión del script de recuperación PostgreSQL y prueba de rollback antes del commit, recuperación y replay de un registro confirmado sin duplicación.
-- [ ] [D] Paginación general de búsqueda de registros Kinesis; si es necesaria para probar de forma fiable la carga elegida, pasa a ser [O].
-- [ ] [O] Fortalecer scripts/verify_idempotent_replay.py: localizar registros de prueba de ambos shards de forma fiable, sin depender de que aparezcan entre los primeros 100 ni aceptar una prueba parcial como exitosa.
+- [ ] [O] Revisión del script de recuperación PostgreSQL y prueba de rollback antes del commit, recuperación y replay de un registro confirmado sin duplicación. — VALIDADO-HIST (evidencia 06/31); revisión pendiente.
+- [ ] [D] Paginación general de búsqueda de registros Kinesis; si es necesaria para probar de forma fiable la carga elegida, pasa a ser [O]. — PENDIENTE.
+- [ ] [O] Fortalecer scripts/verify_idempotent_replay.py: localizar registros de prueba de ambos shards de forma fiable, sin depender de que aparezcan entre los primeros 100 ni aceptar una prueba parcial como exitosa. — PENDIENTE (sigue con `Limit=100`).
 
 Criterios asociados: CA02, CA03, CA04, CE02, CE04.
 
 ### 1.7 - Despliegue y auditoría integral
 
-- [ ] [O] Publicar el commit a auditar y clonar desde GitHub en directorio independiente; no copiar el directorio local ni reutilizar sus artefactos.
-- [ ] [O] Aislamiento de estados, volúmenes, proyectos Docker y puertos respecto del entorno anterior.
-- [ ] [O] Instalación reproducible de dependencias y compilación desde código fuente.
-- [ ] [O] Despliegue limpio mediante Docker Compose.
-- [ ] [O] Inicialización reproducible del backend local y ejecución de tflocal apply.
-- [ ] [O] Validación de infraestructura AWS sin apply.
-- [ ] [O] Ejecución end-to-end y verificación de persistencia de datos crudos.
-- [ ] [O] Demostrar recuperación real de estado de Flink desde checkpoints persistentes, con estrategia de reinicio y verificación de continuidad sin duplicaciones; no sustituir esta prueba por la recuperación PostgreSQL.
-- [ ] [O] Validación de recuperación PostgreSQL.
-- [ ] [O] Validación de eventos duplicados, inválidos, fuera de orden y demasiado tardíos.
-- [ ] [O] Validación de consistencia analítica y mínimo privilegio PostgreSQL.
-- [ ] [O] Medición de lag y Freshness.
-- [ ] [O] Captura Flink Web UI: job saludable, sin excepciones, y checkpoints exitosos visibles (una o varias capturas si es necesario).
-- [ ] [O] Captura PostgreSQL: registros con arrival_timestamp actualizado y lag de ingesta verificable.
-- [ ] [O] Captura DuckDB: consulta sobre Iceberg con datos persistidos; acompañar con consulta de conciliación.
-- [ ] [R] Prueba controlada de concentración por shard y límites de emulación LocalStack.
-- [ ] [O] Evidencias y métricas coherentes de la misma ejecución, incluyendo despliegue tflocal, terraform validate AWS, Firehose/S3, temporalidad y recuperación.
-- [ ] [O] Documentación del apagado seguro del entorno aislado.
+- [ ] [O] Publicar el commit a auditar y clonar desde GitHub en directorio independiente; no copiar el directorio local ni reutilizar sus artefactos. — PENDIENTE.
+- [ ] [O] Aislamiento de estados, volúmenes, proyectos Docker y puertos respecto del entorno anterior. — EN CURSO: aislamiento por proyecto y puertos validado en L4569; gen3 creado el 08/12/2026 con proyecto, volúmenes, red, puertos, backend, estado y directorio de ejecución nuevos; desplegado y con servicios iniciados sin modificar L4568, L4569, sus volúmenes, carpetas de ejecución ni `urban-data-control-plane`. La auditoría integral desde clon limpio sigue pendiente.
+- [ ] [O] Instalación reproducible de dependencias y compilación desde código fuente. — PENDIENTE.
+- [ ] [O] Despliegue limpio mediante Docker Compose. — PENDIENTE.
+- [ ] [O] Inicialización reproducible del backend local y ejecución de tflocal apply. — EN CURSO: backend reproducible validado; `tflocal apply` literal pendiente (ver CA01).
+- [ ] [O] Validación de infraestructura AWS sin apply. — PENDIENTE.
+- [ ] [O] Ejecución end-to-end y verificación de persistencia de datos crudos. — PENDIENTE (Bronze validado aisladamente en L4569).
+- [ ] [O] Demostrar recuperación real de estado de Flink desde checkpoints persistentes, con estrategia de reinicio y verificación de continuidad sin duplicaciones; no sustituir esta prueba por la recuperación PostgreSQL. — PENDIENTE.
+- [ ] [O] Validación de recuperación PostgreSQL. — PENDIENTE.
+- [ ] [O] Validación de eventos duplicados, inválidos, fuera de orden y demasiado tardíos. — PENDIENTE.
+- [ ] [O] Validación de consistencia analítica y mínimo privilegio PostgreSQL. — PENDIENTE. F06-06: pruebas positivas y negativas de privilegios efectivos por rol.
+- [ ] [O] Medición de lag y Freshness. — PENDIENTE.
+- [ ] [O] Captura Flink Web UI: job saludable, sin excepciones, y checkpoints exitosos visibles (una o varias capturas si es necesario). — PENDIENTE.
+- [ ] [O] Captura PostgreSQL: registros con arrival_timestamp actualizado y lag de ingesta verificable. — PENDIENTE.
+- [ ] [O] Captura DuckDB: consulta sobre Iceberg con datos persistidos; acompañar con consulta de conciliación. — PENDIENTE.
+- [ ] [R] Prueba controlada de concentración por shard y límites de emulación LocalStack. — PENDIENTE.
+- [ ] [O] Evidencias y métricas coherentes de la misma ejecución, incluyendo despliegue tflocal, terraform validate AWS, Firehose/S3, temporalidad y recuperación. — PENDIENTE.
+- [ ] [O] Documentación del apagado seguro del entorno aislado. — PENDIENTE.
 
 Criterios asociados: CA01 a CA05, CE01 a CE04.
 
@@ -367,28 +388,28 @@ Criterios asociados: CA01 a CA05, CE01 a CE04.
 
 #### README reproducible
 
-- [ ] [O] README con prerrequisitos y configuración externa; secuencia operativa comenzando con docker compose up, bootstrap, tflocal apply, compilación/submit, ejecución del consumidor y productor, consultas de validación, terraform validate AWS y apagado seguro.
-- [ ] [O] Rutas y comandos verificados en clon desde GitHub.
+- [ ] [O] README con prerrequisitos y configuración externa; secuencia operativa comenzando con docker compose up, bootstrap, tflocal apply, compilación/submit, ejecución del consumidor y productor, consultas de validación, terraform validate AWS y apagado seguro. — EN CURSO (README transitorio). F06-07: incluir un procedimiento reproducible de prueba híbrida con otra ventana UTC, un caso MISMATCH y un grupo ausente.
+- [ ] [O] Rutas y comandos verificados en clon desde GitHub. — PENDIENTE.
 
 #### DAAT
 
-- [ ] [O] Diagrama de arquitectura local y arquitectura objetivo AWS, con ramas histórica, caliente y cruda.
-- [ ] [O] Configuración crítica del sistema, coherente con las variables y outputs reales.
-- [ ] [R] Documentación explícita del contrato de eventos.
-- [ ] [O] Justificación de shards, retención y paralelismo.
-- [ ] [O] Justificación de checkpoints y Watermarks.
-- [ ] [R] Justificación del TTL de deduplicación, si se implementa.
-- [ ] [O] Documentación de semántica exactly-once, idempotencia y sus límites.
-- [ ] [O] Análisis de backpressure y recuperación ante fallos, incluyendo estrategia de reinicio y restauración de Flink.
-- [ ] [O] Análisis de hot shards y distinción entre concentración local y saturación real de AWS.
-- [ ] [O] Análisis de trade-offs y costos.
-- [ ] [O] Analizar lectura compartida por shard de Kinesis y verificar cuotas oficiales vigentes (caudal y llamadas GetRecords), modalidades reales de lectura de Flink, consumidor PostgreSQL y Firehose; comparar consumo estándar y Enhanced Fan-Out, capacidad dedicada y costos según modo de capacidad y tarifas AWS. Relacionar concurrencia, hot shards, lag y backpressure; distinguir concentración de eventos de saturación real. No extrapolar mediciones de LocalStack a AWS.
-- [ ] [O] Justificación de mínimo privilegio y resultado de auditoría de comodines; no presentar excepciones como cumplimiento automático.
-- [ ] [O] Documentación del ciclo de vida Terraform.
-- [ ] [O] Plan de migración de endpoints y credenciales, catálogo JDBC a Glue, Flink local a Managed Service for Apache Flink y consumidor/PostgreSQL a Redshift Serverless con Streaming Ingestion.
-- [ ] [O] Limitaciones del entorno local frente a AWS.
-- [ ] [O] Evidencias de Flink UI, PostgreSQL y DuckDB, métricas de lag/checkpoints/freshness y conciliación.
-- [ ] [O] Documento de Arquitectura y Auditoría Técnica completo en PDF, con enlaces accesibles al repositorio y evidencias.
+- [ ] [O] Diagrama de arquitectura local y arquitectura objetivo AWS, con ramas histórica, caliente y cruda. — PENDIENTE.
+- [ ] [O] Configuración crítica del sistema, coherente con las variables y outputs reales. — PENDIENTE.
+- [ ] [R] Documentación explícita del contrato de eventos. — PENDIENTE.
+- [ ] [O] Justificación de shards, retención y paralelismo. — PENDIENTE.
+- [ ] [O] Justificación de checkpoints y Watermarks. — PENDIENTE.
+- [ ] [R] Justificación del TTL de deduplicación, si se implementa. — PENDIENTE.
+- [ ] [O] Documentación de semántica exactly-once, idempotencia y sus límites. — PENDIENTE.
+- [ ] [O] Análisis de backpressure y recuperación ante fallos, incluyendo estrategia de reinicio y restauración de Flink. — PENDIENTE.
+- [ ] [O] Análisis de hot shards y distinción entre concentración local y saturación real de AWS. — PENDIENTE.
+- [ ] [O] Análisis de trade-offs y costos. — PENDIENTE.
+- [ ] [O] Analizar lectura compartida por shard de Kinesis y verificar cuotas oficiales vigentes (caudal y llamadas GetRecords), modalidades reales de lectura de Flink, consumidor PostgreSQL y Firehose; comparar consumo estándar y Enhanced Fan-Out, capacidad dedicada y costos según modo de capacidad y tarifas AWS. Relacionar concurrencia, hot shards, lag y backpressure; distinguir concentración de eventos de saturación real. No extrapolar mediciones de LocalStack a AWS. — PENDIENTE.
+- [ ] [O] Justificación de mínimo privilegio y resultado de auditoría de comodines; no presentar excepciones como cumplimiento automático. — PENDIENTE. F06-01 y F06-06 (matriz de permisos por rol).
+- [ ] [O] Documentación del ciclo de vida Terraform. — PENDIENTE.
+- [ ] [O] Plan de migración de endpoints y credenciales, catálogo JDBC a Glue, Flink local a Managed Service for Apache Flink y consumidor/PostgreSQL a Redshift Serverless con Streaming Ingestion. — PENDIENTE. F06-03: comparar `REFRESH MATERIALIZED VIEW CONCURRENTLY` de PostgreSQL con el refresco automático o incremental de Redshift, incluidas sus restricciones.
+- [ ] [O] Limitaciones del entorno local frente a AWS. — PENDIENTE (incluir PERSISTENCE=0 de LocalStack Hobby y la guarda de endpoint interno de Flink). F06-08: enumerar expresamente las verificaciones AWS reales pendientes (conectividad, Glue, S3, KMS, Streaming Ingestion), no ejecutadas por las restricciones del proyecto.
+- [ ] [O] Evidencias de Flink UI, PostgreSQL y DuckDB, métricas de lag/checkpoints/freshness y conciliación. — PENDIENTE.
+- [ ] [O] Documento de Arquitectura y Auditoría Técnica completo en PDF, con enlaces accesibles al repositorio y evidencias. — PENDIENTE.
 
 Referencias técnicas para revisar durante la implementación:
 
@@ -417,12 +438,31 @@ Criterios asociados: CE01 a CE04.
 
 ## 4. EVIDENCIAS
 
-Directorio: evidencias/proyecto-final/
+Directorio: evidencias/proyecto-final/ (vacío al 08/12/2026; capturas conservadas externamente).
 
 | ID | Archivo | Descripción | Criterio |
 | -- | ------- | ----------- | -------- |
 | 01 | 01_creacion_rama_capstone.png | Creación y validación de la rama | Control de versiones |
 | 02 | 02_estructura_repositorio_capstone.png | Estructura modular, organización SQL y validación del stage previo al cierre | CE01, CE03 (estructural) |
+| 05k | 05k_apply_infraestructura_modular_capstone.png | Apply de infraestructura modular local | CA01 (ejecución local) |
+| 05l | 05l_idempotencia_terraform_capstone.png | Idempotencia Terraform (0 cambios) | CA01, CE03 |
+| 05m | 05m_reconstruccion_automatizada_capstone.png | Reconstrucción automatizada aislada | CA01, CE02 |
+| 05n | 05n_kinesis_firehose_s3_bronze_validado.png | Kinesis → Firehose → S3 Bronze | CA01 (Firehose) |
+
+Las filas 05k–05n están seleccionadas, pero su existencia física y legibilidad están pendientes de verificar antes de incorporarlas.
+
+Evidencias intermedias propuestas para gen3 (1.5.3.B.2 y B.3), pendientes de captura por Gabriela; no son las capturas obligatorias definitivas, que se obtendrán en la corrida integral de 1.7:
+
+| ID | Archivo propuesto | Descripción | Criterio |
+| -- | ----------------- | ----------- | -------- |
+| 05o | 05o_reconstruccion_gen3_estado_inspect.png | Inspección de solo lectura del estado gen3 (25 recursos, serial 2). El resultado original del apply no se capturó; su respaldo es el SHA256 del plan auditado y del estado remoto (sección 7). | CA01 (ejecución local) |
+| 05p | 05p_servicios_gen3_postgres_flink.png | Servicios gen3 saludables y Flink con TaskManager y slots | CA01, CE02 |
+| 05q | 05q_flink_submit_intencion_jobid_gen3.png | Registros de intención y resultado asociados al JobID | CE02, CE04 |
+| 05r | 05r_flink_ui_job_running_gen3.png | Flink Web UI con el job RUNNING y sin excepciones | CA04 (intermedia) |
+| 05s | 05s_flink_checkpoint_completado_gen3.png | Pestaña Checkpoints con al menos un checkpoint COMPLETED | CA03, CA04 (intermedia, en reposo) |
+| 05t | 05t_flink_submit_idempotente_gen3.png | Segunda invocación sin reenvío y único job activo | CE04 |
+
+Respaldo textual (fuera del repositorio, sin secretos): respuestas REST de Flink del 08/12/2026 en `capstone-runs\data-engineering-capstone-gen3\evidence-b3\` y registros en `flink-submits\`.
 
 Evidencias obligatorias pendientes (numeración al momento de captura): Flink Web UI con ejecución saludable y checkpoints; PostgreSQL con arrival_timestamp y lag; DuckDB consultando Iceberg. Complementar con freshness, conciliación y despliegue reproducible.
 
@@ -460,3 +500,84 @@ Nombre: Gabriela_Baruzzo_Capstone_RealTime.pdf
 Formato: PDF.
 
 Modalidad: entrega exclusiva del archivo PDF, después de verificar la integración autorizada del Capstone a main y la accesibilidad de los enlaces.
+
+---
+
+## 7. ESTADO VIGENTE Y TRAZABILIDAD (08/12/2026)
+
+### Inspección 1.5.3.B.0 (solo lectura)
+
+- Git: `feature/capstone-realtime` en 18ab283, sincronizada con origin; tres stashes intactos; `git diff --check` sin errores.
+- Cambios locales sin commit: `.env.example`, `docker-compose.yml` y `flink-app/src/main/java/com/dataengineering/LakehouseJob.java`. `AGENTS.md` sin seguimiento por decisión (fuera de Git).
+- Docker Desktop activo; todos los contenedores del proyecto detenidos; solo `urban-data-control-plane` en ejecución (no se interviene).
+- L4568 conserva contenedores LocalStack, PostgreSQL, JobManager y TaskManager, y volúmenes `localstack_data`, `postgres_data` y `flink_checkpoints`. L4569 conserva solo LocalStack y su volumen. Proyectos históricos (`capstone`, `capstone-clean`, `local`, `pre05`) y sus volúmenes conservados.
+- Estado de los recursos LocalStack: desconocido (contenedores detenidos y `PERSISTENCE=0`). Es un riesgo conocido de que no persistan; no se verificó su pérdida efectiva ni la compatibilidad de los metadatos Iceberg de L4568.
+- Puertos 4566–4570, 5432–5435 y 8081–8083 libres.
+
+### Recomendaciones docentes confirmadas
+
+Pre-entrega 05: aprobada con 93/100, sin devolución detallada adicional. Pre-entrega 06: devolución completa confirmada. Cada recomendación se integró en los ítems existentes, sin crear tareas paralelas:
+
+| ID | Recomendación confirmada (Pre-entrega 06) | Ítems donde se integra |
+| -- | ----------------------------------------- | ---------------------- |
+| F06-01 | Reducir o justificar los permisos adicionales del consumidor y `ListStreams` con comodín; eliminarla si no se usa o justificar su alcance conforme a AWS. | CA05 (mínimo privilegio y comodines); 1.4 Streaming Ingestion, auditoría de comodines y eliminación de permisos; 1.8 justificación de mínimo privilegio. |
+| F06-02 | Comentar el SQL: CTE, ventanas temporales UTC, tolerancias de comparación y bloques de privilegios. | CA05 roles PostgreSQL; 1.6 generalización de `consistency.sql`. |
+| F06-03 | Profundizar las diferencias entre `REFRESH MATERIALIZED VIEW CONCURRENTLY` y el refresco automático o incremental de Redshift, con sus restricciones. | 1.8 plan de migración. |
+| F06-04 | Conectar efectivamente `kinesis_rejected_events` y demostrar un refresco posterior a la llegada de nuevos registros. | CA02 vista materializada y eventos inválidos; 1.5 consumidor continuo; 1.6 eventos inválidos. |
+| F06-05 | Convertir el consumidor por lotes en un servicio continuo con reintentos, backoff, recuperación y monitoreo de errores. | 1.5 consumidor continuo; CA04 detección de retrasos del consumidor. |
+| F06-06 | Matriz de permisos esperados por rol y verificación de privilegios efectivos con pruebas positivas y negativas. | CA05 roles PostgreSQL; 1.7 mínimo privilegio PostgreSQL; 1.8 justificación de mínimo privilegio. |
+| F06-07 | Procedimiento reproducible en el README para la prueba híbrida con otra ventana UTC, un caso MISMATCH y un grupo ausente. | 1.8 README; 1.6 detección de diferencias entre ramas. |
+| F06-08 | Plan controlado y comprobaciones reales de conectividad, Glue, S3, KMS y Streaming Ingestion antes de habilitar AWS. | 1.4 validate AWS definitivo; 1.8 limitaciones del entorno local. Solo validación estática y local. |
+
+Conflictos y observaciones para revisión:
+
+- F06-08 excede las restricciones del proyecto (sin plan, apply ni destroy contra AWS real). Por las restricciones registradas, para las partes exclusivas de AWS alcanza con definirlas y validarlas mediante `terraform validate`; las comprobaciones reales quedan documentadas como pendientes, no ejecutadas. Las prioridades no cambian.
+- F06-07 agrega un procedimiento al README que la consigna no pide de forma explícita; se integra en el ítem [O] del README sin cambiar su prioridad. Revisar si conviene tratarlo como [R].
+- F06-01 concuerda con el criterio CA05 de no usar comodines sobre recursos de producción; `kinesis:ListStreams` se audita igual que los demás comodines.
+
+Las demás mejoras del checklist (deduplicación, late events, parametrización de watermarks, etc.) son requisitos de la consigna o propuestas técnicas, no devoluciones docentes.
+
+### Bloque 1.5.3.B.1 — script de submit (08/12/2026)
+
+- Archivo: `scripts/Submit-CapstoneFlinkJob.ps1` (nuevo, sin commit). Estado: IMPLEMENTADO, con validación estática y negativa. No es VALIDADO-CAPSTONE.
+- Validaciones: parser de Windows PowerShell 5.1 sin errores; archivo ASCII; 20 pruebas negativas (parámetros, Plan + Build, proyectos históricos, rutas de checkpoint, sesión ausente o incoherente, gen3 inexistente) con bloqueo en el control esperado; 4/4 pruebas aisladas de exclusión mutua (concurrencia, liberación, bloqueo abandonado y recuperación). Docker, volúmenes y `capstone-runs` sin cambios antes y después.
+- Plan contra gen3 inexistente: 4 controles superados (parámetros, sesión, herramientas y artefacto, SHA256 `f5b37b098e0935dca36c0db103fd578e3a4c9787282530b40f8795f205aebe5b`); primer bloqueo: 0 contenedores LocalStack del proyecto.
+- Pendiente de B.3: ejecución funcional (identidad STS, outputs del estado remoto, configuración de los contenedores, ayuda del CLI, copia, submit, RUNNING, checkpoint, registro operativo), límite REST frente al JAR de 162383354 bytes y restauración desde checkpoint. Decisión: mantener la configuración REST por defecto en la primera ejecución; analizar logs y configuración efectiva solo si B.3 muestra un problema real.
+- Revisión posterior (08/12/2026) de submits ambiguos: se corrigieron dos defectos. (1) Un registro `SUBMIT_AMBIGUOUS` no bloqueaba nuevos submits si Flink no mostraba ningún job; ahora Plan y Submit se bloquean hasta que exista `resolution-<registro>.json` con `decision` y `resolvedBy` (procedimiento manual documentado en el encabezado del script). (2) El `finally` eliminaba siempre la copia temporal; ahora se conserva si hubo intento de submit sin confirmación de JobID, y el registro indica su ruta y retención. Un fallo posterior a un JobID confirmado se registra como `SUBMIT_ACCEPTED_NOT_RUNNING` (procedencia verificable). Liberar el mutex no confirma la finalización del proceso remoto.
+- Pruebas versionadas en `tests/submit/` (sin rutas temporales ni secretos): `Test-SubmitFlinkJobNegative.ps1` 20/20 (usa un proyecto de prueba inexistente y verifica precondiciones; Docker y `capstone-runs` sin cambios), `Test-SubmitFlinkJobLock.ps1` 5/5 y `Test-SubmitFlinkJobAmbiguity.ps1` 12/12 (bloqueo sin job visible, resolución incompleta o inválida, regla de conservación y orden de controles en el script).
+
+### Bloque 1.5.3.B.2 — reconstrucción gen3 (08/12/2026, completado)
+
+- Controles previos: contexto `desktop-linux`; gen3 sin contenedores, volúmenes, redes ni directorio de ejecución; puertos 4570/5435/8083 libres; sin variables AWS, Terraform, Docker o proxy heredadas; sin overrides ni estados en los roots; solo `urban-data-control-plane` en ejecución. Existe `~/.aws` en el host (no se leyó); lo neutralizan las credenciales ficticias explícitas, la eliminación de perfiles y los endpoints auditados.
+- Bootstrap (`Start-CapstoneBootstrap.ps1`): COMPLETADO. LocalStack gen3 HEALTHY en `127.0.0.1:4570`, APIs vacías, override con 105 endpoints, todos locales; plan 4 CREATE (SHA256 `55E4BF81…D75F`), apply 4/4, estado bootstrap 4/4 (SHA256 `5AB1C42D…85F9`), backend con versionado, AES256 y bloqueo público, vacío.
+- Despliegue modular (`Deploy-CapstoneInfrastructure.ps1 -Mode Deploy`): DETENIDO. Se invocó con `2>&1`; en PowerShell 5.1 el banner de deprecación que `tflocal` escribe en stderr se convirtió en un `NativeCommandError` terminante durante la generación del override (DRY_RUN), antes de init, plan y apply. Verificado: backend remoto con 0 objetos, sin streams, override retirado, `backend.tf` íntegro, sin procesos Terraform activos. Residuo: `modular-automation-a4d3d54972714d67b2a9d5081a6cb608\` (solo `backend.generated.hcl` y `backend.original.tf.bak`, sin estado ni plan), que activa el guard de no reutilización del script. El reintento requiere una decisión sobre ese directorio.
+- Residuo: con autorización, renombrado a `failed-20261208-modular-automation-a4d3d54972714d67b2a9d5081a6cb608\` tras verificar ruta, ausencia de enlace, contenido (solo los 2 archivos), procesos, destino inexistente y backend sin cambios. SHA256 iguales antes y después (`AAEEC18C…E632`, `98E437D9…498C`; este último coincide con `backend.tf`). No se eliminó ni alteró contenido ni el guard de no reutilización.
+- Despliegue modular (reintento sin `2>&1` y sin desactivar el manejo de errores): COMPLETADO. Ejecución `modular-automation-70e619ec38814767997ae55d23f2c951`; override con 110 URLs, 0 externas; plan 25 creaciones, 0 modificaciones, 0 eliminaciones ni reemplazos, SHA256 `63512FEE…9B89`; se aplicó exactamente ese plan: 25/25; estado remoto serial 2 (SHA256 `CAEB1AF7…F258`), respaldo con integridad verificada; plan posterior sin cambios (idempotencia sin segundo apply). El backend contiene solo `local/terraform.tfstate`.
+- Verificación independiente por API local: Kinesis ACTIVE, 2 shards abiertos, 24 h, PROVISIONED; Firehose ACTIVE, prefijo `bronze/ingesta/`, buffer 5 MB / 60 s, `error_output_prefix` aún con expresiones, 0 objetos en Bronze; VPC, 2 subredes privadas, endpoint S3 Gateway, 0 Internet Gateways; 3 roles IAM, 2 políticas, 2 alarmas. Firehose no se declara validado en gen3: no se enviaron eventos.
+- Servicios: `docker compose up -d --no-recreate postgres checkpoint-init jobmanager taskmanager` (LocalStack conservó su ID de contenedor). PostgreSQL 16.16 saludable: 8 roles (los tres `*_app` y `lakehouse_user` con login; ninguno superusuario; membresías `ingestion_app`→`ingestion_writer`, `mv_refresh_app`→`mv_refresh_owner`, `duckdb_app`→`duckdb_reader`), 3 tablas y `mv_transactions` (owner `mv_refresh_owner`), 0 filas, 0 líneas ERROR/FATAL. Flink 1.20.5: REST `127.0.0.1:8083`, 1 TaskManager, 2/2 slots libres, 0 jobs, configuración de checkpoints y reinicio efectiva, límite REST sin modificar; volumen `flink:flink 770`, escribible por `flink` en ambos contenedores.
+- Submit en modo Plan: 13 controles superados, código 0, sin archivos creados; ARN `arn:aws:kinesis:us-east-1:000000000000:stream/data-engineering-local-stream`; huella de configuración `33584ec725c3ae23`; JAR SHA256 `f5b37b09…be5b`. No se repitieron las 37 pruebas de B.1 (sin cambios en el script).
+- Observación no reproducida: la primera medición de cambios en `capstone-runs` durante el Plan indicó una diferencia; dos mediciones controladas posteriores (escritura y acceso) dieron 0 diferencias. No se considera hecho comprobado.
+- Riesgo identificado (sin implementar): el registro `SUBMIT_AMBIGUOUS` se escribe después de `flink run`. Si el proceso PowerShell se termina abruptamente entre el intento y el registro (cierre de ventana, kill, corte de energía) o con Ctrl+C (ejecuta `finally`, no `catch`), no queda registro: la copia temporal quedaría huérfana y un submit posterior podría reenviar si el job aún no es visible. Propuesta acotada: registro `SUBMIT_INTENT` con `CreateNew` y flush antes de `flink run` (intentId, ruta temporal, hash, configuración); registro final que lo referencie; una intención sin resultado final bloquea como un ambiguo; Plan informa copias `/tmp/capstone-submit-*.jar` huérfanas; ampliar `Test-SubmitFlinkJobAmbiguity.ps1`. Requiere autorización.
+- Estado al cierre de B.2: gen3 activo. No se enviaron eventos ni jobs; requisitos funcionales de Flink y CA/CE sin cambios.
+
+### Bloque 1.5.3.B.3 — registro de intención y submit real (08/12/2026, completado)
+
+- Registro de intención (sin commit): `intent-<utc>-<intentId>.json` se persiste después del mutex y de todas las validaciones, y antes de copiar el JAR o ejecutar `flink run`. Escritura en `.partial` con `CreateNew` y `Flush(true)` (FlushFileBuffers), renombrado sin sobrescritura al nombre final y relectura verificada; si falla, el script aborta antes de cualquier operación externa. Incluye intentId, UTC, proyecto, puertos e IDs de contenedores, SHA256 y tamaño del JAR, ARN, cuenta, configuración y su huella, bucket/clave/lineage/serial del estado Terraform y ruta temporal prevista (`/tmp/capstone-submit-<sha16>-<intentId>.jar`); sin secretos. Los resultados finales (esquema 2) referencian `intentId` e `intentFile` y también se escriben con flush.
+- Auditoría (`Get-SubmitAudit`): bloquean una intención sin resultado, un `SUBMIT_AMBIGUOUS` sin resolución, un `.partial` remanente, registros corruptos o incompletos, resultados que referencian intenciones inexistentes o que no coinciden con su intención y más de un resultado por intención. Cierran una intención: `SUBMIT_RUNNING`, `SUBMIT_ACCEPTED_NOT_RUNNING`, `SUBMIT_FAILED_AFTER_ACCEPT` y `ABORTED_BEFORE_SUBMIT` (fallo comprobado antes del comando remoto). No hay resolución automática por ausencia de jobs. La resolución manual exige `decision`, `resolvedBy`, `verified` y `utc`; los registros originales se conservan.
+- Copias temporales: Plan y Submit listan (solo lectura) `/tmp/capstone-submit-*.jar` en el JobManager y las asocian con su intención por el nombre; nunca las eliminan. La eliminación en `finally` sigue limitada a la copia propia con JobID confirmado o sin intento de submit.
+- Limitación de durabilidad: el flush protege frente a la terminación del proceso (cierre de ventana, kill, Ctrl+C); ante cortes de energía o caídas del sistema depende de NTFS, la caché del disco y el hardware. Un renombrado perdido deja un `.partial`, que bloquea (fallo cerrado).
+- Pruebas: `Test-SubmitFlinkJobAmbiguity.ps1` 35/35 (A1–A7 adaptados a la nueva resolución; I1–I13 intenciones, asociación, corrupción, `.partial`, varias pendientes y resoluciones válidas e inválidas; W1–W4 persistencia, no sobrescritura y fallo de escritura; X1–X2 interrupciones simuladas; C1 clasificación de copias; T1–T3; S1–S4 orden mutex → intenciones → jobs → fin de Plan → revalidación → intención → copia → `flink run`). Regresión: negativas 20/20 y mutex 5/5. El arnés negativo comparaba el texto `Status` de `docker ps` ("Up N minutes"), que cambia en laboratorios activos; se corrigió para comparar ID, estado y creación, y confirmó Docker y `capstone-runs` sin cambios. Parser PowerShell 5.1 sin errores; script ASCII.
+- Plan en gen3: 14 controles superados, 0 copias temporales, 0 intenciones pendientes, 0 jobs, 2/2 slots; `capstone-runs` sin cambios.
+- Submit real (21:26:21–21:26:52 UTC, sin `-Build`, configuración REST por defecto, `-TimeoutSeconds 300`): 18 controles; intención `c27993d4…a57b` persistida a las 21:26:29.637Z, antes de la copia; copia temporal con SHA256 verificado igual al del JAR (`f5b37b09…be5b`); `flink run -d` con JobID `362d87f83680ff11fb4b86498d57243d`; RUNNING con los 4 vértices; único job activo; registro `SUBMIT_RUNNING` con el mismo intentId, SHA256, ARN, huella y ruta temporal; copia temporal eliminada (0 copias remanentes). Sin error por el tamaño del JAR.
+- Primer checkpoint (`GET /jobs/:jobid/checkpoints`): chk-1 COMPLETED, disparado 21:27:26.416Z, confirmado 21:27:26.528Z, 112 ms, 5572 bytes de estado, 0 fallidos, 0 restaurados; configuración del job `exactly_once`, intervalo 60 s, timeout 120 s, máximo concurrente 1, externalización habilitada sin borrado al cancelar, `FileSystemCheckpointStorage`; `_metadata` de 8542 bytes visible desde JobManager y TaskManager (sin modificar). 0 excepciones. Es una validación del checkpointing en reposo, sin eventos: no prueba procesamiento, consistencia ni recuperación.
+- Submit idempotente: segunda invocación en modo Submit a las 21:27:47Z; 15 controles; job activo con procedencia verificada; `ALREADY_ACTIVE_VERIFIED`; sin intención, copia ni job nuevos; JobID igual y un único job activo (1/2 slots en uso).
+- Estado: gen3 y el job quedan activos. No se produjeron eventos. No se modificaron `LakehouseJob.java`, el consumidor, Terraform ni la configuración REST. Requisitos funcionales de procesamiento y CA/CE sin cambios.
+
+### Inconsistencias registradas
+
+1. Recuento de `Resource = "*"`: 5 actuales frente a los seis registrados en 1.4.
+2. Tamaño del JAR: 1.3 registró 162382933 bytes; el build vigente pesa 162383354 bytes.
+3. El `.env` local no contiene las seis claves `FLINK_*` de `.env.example`.
+4. Las guardas de endpoint del consumidor y de `producer_local_test.py` exigen el puerto 4566; los laboratorios del Capstone usan 4568, 4569 y 4570.
+5. `backend.local.hcl` versionado apunta a 4566; los despliegues del Capstone generan su propia configuración de backend.
+6. La corrección del prefijo Firehose (18ab283) se aplicó en L4569, pero no en L4568.

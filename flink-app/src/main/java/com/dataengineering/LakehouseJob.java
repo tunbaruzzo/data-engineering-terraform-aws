@@ -65,22 +65,22 @@ public class LakehouseJob {
     // CONFIGURACION GENERAL
     // ========================================================
 
-    private static final String REGION = "us-east-1";
+    private static final String REGION = requiredEnv("AWS_REGION");
 
     private static final String ENDPOINT =
-            "http://localstack:4566";
+            requiredLocalEndpoint();
 
     private static final String WAREHOUSE =
-            "s3://lakehouse/warehouse";
+            requiredEnv("FLINK_WAREHOUSE_URI");
 
     private static final String CATALOG_NAME =
-            "jdbc_catalog";
+            requiredEnv("FLINK_CATALOG_NAME");
 
     private static final String DATABASE =
-            "lakehouse_db";
+            requiredEnv("FLINK_ICEBERG_DATABASE");
 
     private static final String TABLE =
-            "transaction_metrics";
+            requiredEnv("FLINK_ICEBERG_TABLE");
 
     private static final long CHECKPOINT_MS = 60000L;
 
@@ -109,13 +109,30 @@ public class LakehouseJob {
     // CATALOGO JDBC DE ICEBERG
     // ========================================================
 
+    // El job JDBC local no debe conectarse a AWS real.
+    private static String requiredLocalEndpoint() {
+        String endpoint = requiredEnv("FLINK_LOCALSTACK_ENDPOINT");
+        if (!"http://localstack:4566".equals(endpoint)) {
+            throw new IllegalStateException("Endpoint LocalStack interno no autorizado");
+        }
+        return endpoint;
+    }
+
+    private static int positiveIntEnv(String name) {
+        int value = Integer.parseInt(requiredEnv(name));
+        if (value < 1) {
+            throw new IllegalArgumentException("Valor positivo requerido: " + name);
+        }
+        return value;
+    }
+
     private static CatalogLoader createCatalogLoader() {
 
         Map<String, String> properties = new HashMap<>();
 
         properties.put(
                 "uri",
-                "jdbc:postgresql://postgres:5432/lakehouse"
+                requiredEnv("FLINK_CATALOG_JDBC_URL")
         );
 
         properties.put(
@@ -484,7 +501,7 @@ public class LakehouseJob {
                 StreamExecutionEnvironment
                         .getExecutionEnvironment();
 
-        env.setParallelism(1);
+        env.setParallelism(positiveIntEnv("FLINK_PARALLELISM"));
 
         // Iceberg confirma los archivos mediante checkpoints.
         env.enableCheckpointing(
@@ -628,7 +645,7 @@ public class LakehouseJob {
 
                 .tableLoader(tableLoader)
 
-                .writeParallelism(1)
+                .writeParallelism(positiveIntEnv("FLINK_SINK_PARALLELISM"))
 
                 .append();
 
@@ -637,7 +654,7 @@ public class LakehouseJob {
         // ====================================================
 
         env.execute(
-                "Preentrega 05 - Local Iceberg Lakehouse"
+                "Capstone - Local Iceberg Lakehouse"
         );
     }
 }
