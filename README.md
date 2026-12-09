@@ -1180,12 +1180,157 @@ redondeando a centavos.
   replay del consumidor, la consulta de conciliación versionada en
   DuckDB y la auditoría desde un clon limpio.
 - La latencia de ingesta observada (media de 4.3 s, máximo de 8.1 s
-  entre `ApproximateArrivalTimestamp` y `arrival_timestamp`) refleja
-  el backoff ante el cupo compartido de GetRecords en el emulador y
-  no se extrapola a AWS.
+  entre `ApproximateArrivalTimestamp` y `arrival_timestamp`) incluye
+  el intervalo de sondeo del consumidor, la espera ante el cupo
+  compartido de GetRecords del emulador y la confirmación
+  transaccional. No se midió cuánto aporta cada parte, y no se
+  extrapola a AWS.
 - `app/query_iceberg.py` apunta a un endpoint histórico fijo; la
   lectura de Iceberg en gen4 se hizo con DuckDB desde un script
-  temporal fuera del repositorio.
+  temporal fuera del repositorio. La conciliación reproducible se
+  describe en la sección siguiente.
+
+### Conciliación híbrida reproducible (`app/reconcile_batch.py`)
+
+Qué es: una comparación, ventana por ventana y tipo por tipo, entre
+la rama analítica (PostgreSQL) y la rama histórica (Iceberg), hecha
+en DuckDB, que lee las dos fuentes en la misma sesión. Si se le da
+el manifiesto del lote, compara además ambas ramas contra los
+resultados esperados calculados de forma independiente. Que las
+ramas coincidan entre sí no alcanza: podrían estar mal las dos de la
+misma manera.
+
+Regla, para cada ventana cerrada y cada tipo:
+
+```text
+PostgreSQL = Iceberg transaction_metrics + Iceberg late_events
+```
+
+Por qué se suman los tardíos: PostgreSQL inserta todo evento válido,
+llegue cuando llegue. Flink, en cambio, no reabre una ventana que el
+watermark ya cerró, y desvía esos eventos a `late_events`. Sin
+sumarlos, cualquier ventana con tardíos daría una diferencia que no
+es un error.
+
+Cómo funciona:
+
+- **Fuentes.**
+  - PostgreSQL: `analytics.mv_transactions`, con el rol `duckdb_app`,
+    ATTACH `READ_ONLY` y sesión de solo lectura. La contraseña sale
+    solo de `DUCKDB_DB_PASSWORD` (`.env`), nunca de un argumento.
+  - Iceberg: `transaction_metrics` y `late_events`, desde la metadata
+    vigente que registra el catálogo JDBC, con credenciales S3
+    ficticias explícitas.
+  - Solo se aceptan endpoints loopback con puerto explícito. Las
+    tablas de trabajo son temporales y en memoria; nada se escribe en
+    PostgreSQL ni en Iceberg.
+- **Ventanas.** Tumbling de `--window-seconds` (60) alineadas al
+  epoch en UTC, la misma semántica que Flink. El universo es
+  `[--window-from, --window-to)`: el límite superior es exclusivo y
+  tiene que ser menor o igual que el inicio de la primera ventana
+  todavía abierta. Las fechas se aceptan con cualquier zona y se
+  normalizan a UTC.
+- **Grupos ausentes.** Las claves salen de la unión de PostgreSQL,
+  Iceberg, `late_events` y el esperado; nunca de un INNER JOIN. Los
+  indicadores de presencia se calculan antes de completar con cero:
+  - Una ausencia prevista por el manifiesto no es error; por ejemplo,
+    PURCHASE 11:59 sin agregado en Iceberg porque solo tuvo tardíos.
+  - Una ausencia imprevista, o un grupo que el manifiesto no tiene, da
+    MISMATCH.
+- **Importes.** Iceberg los guarda como `double`. Cada valor se
+  redondea a centavos y se convierte a `DECIMAL(18,2)` antes de sumar
+  o restar; las diferencias son decimales exactos. Para una versión
+  productiva se recomienda `DECIMAL` también en Iceberg.
+- **Eventos de avance.** Se excluyen por `transaction_id` (tomados del
+  manifiesto). Además se verifica que estén en PostgreSQL y fuera del
+  universo.
+- **Lectura estable.** Antes y después de leer se comparan los
+  registros totales del snapshot vigente de Iceberg y las filas y el
+  `max(arrival_timestamp)` de la vista. Si cambian, el estado es
+  `UNSTABLE`.
+
+Qué significa cada estado:
+
+| Estado | Significado | Salida |
+|---|---|---|
+| `OK` | Diferencia 0 en conteo e importe, presencia coherente y, si hay manifiesto, igual al esperado | 0 |
+| `MISMATCH` | Alguna diferencia entre ramas, contra el esperado, de presencia o en un evento de avance; la columna `detalle` dice cuál | 1 |
+| `UNSTABLE` o error | Lectura con datos cambiando, configuración o conexión inválida | 2 |
+
+Ejecución (PowerShell, laboratorio gen4):
+
+```powershell
+$B = Join-Path $env:LOCALAPPDATA "DataEngineering\capstone-runs\batches\lote-01"
+$E = Join-Path $env:LOCALAPPDATA "DataEngineering\capstone-runs\data-engineering-capstone-gen4\evidence-reconcile"
+.\.venv\Scripts\python.exe -B app\reconcile_batch.py `
+  --pg-port 5436 --s3-endpoint http://127.0.0.1:4571 `
+  --window-from 2026-12-09T11:59:00Z --window-to 2026-12-09T12:02:00Z `
+  --manifest "$B\manifest.jsonl" --expected-txt "$B\expected.txt" `
+  --output "$E\reconcile-lote-01.json"
+```
+
+El JSON de salida es un archivo nuevo (la herramienta no
+sobrescribe). Registra la versión de DuckDB y de las extensiones, el
+universo UTC, los snapshots y archivos de metadata leídos, el estado
+de la vista, el hash del manifiesto y cada grupo comparado.
+
+Procedimiento de prueba híbrida (F06-07), sin modificar el
+laboratorio:
+
+1. **Caso OK:** el comando anterior.
+2. **Otra selección UTC:** `--window-from 2026-12-09T09:00:00-03:00`
+   equivale a 12:00 UTC y deja fuera la ventana 11:59.
+3. **Caso MISMATCH sobre datos reales:** sin `--manifest` y con
+   `--window-to 2026-12-09T12:03:00Z`, el universo incluye la ventana
+   abierta 12:02. Sus 2 eventos de avance están en PostgreSQL y no en
+   Iceberg, así que da MISMATCH y salida 1.
+4. **Grupo ausente, grupo adicional, diferencias de conteo y de un
+   centavo:** se simulan en las pruebas (`tests/test_reconcile_batch.py`)
+   sobre tablas temporales de DuckDB, con la misma consulta SQL.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m unittest tests.test_reconcile_batch -v
+```
+
+Resultado en gen4 con `lote-01` (DuckDB 2.0.1; universo
+`[2026-12-09T11:59:00Z, 2026-12-09T12:02:00Z)`; snapshots
+`7086784629911831925` de `transaction_metrics` y
+`1875030776468605517` de `late_events`):
+
+| Ventana UTC | Tipo | PostgreSQL | Iceberg | `late_events` | Diferencia | Estado |
+|---|---|---|---|---|---|---|
+| 11:59 | PURCHASE | 3 / 8350.45 | ausente (previsto) | 3 / 8350.45 | 0 / 0.00 | OK |
+| 12:00 | PURCHASE | 29 / 79211.29 | 29 / 79211.29 | 0 | 0 / 0.00 | OK |
+| 12:00 | REFUND | 4 / 11587.00 | 4 / 11587.00 | 0 | 0 / 0.00 | OK |
+| 12:01 | PURCHASE | 7 / 19980.68 | 7 / 19980.68 | 0 | 0 / 0.00 | OK |
+| 12:01 | REFUND | 4 / 12286.03 | 4 / 12286.03 | 0 | 0 / 0.00 | OK |
+| **Total** | | **47 / 131415.45** | **44 / 123065.00** | **3 / 8350.45** | **0 / 0.00** | **OK** |
+
+`expected.txt` coincidió con el manifiesto, la lectura fue estable y
+no hubo publicaciones durante la lectura.
+
+Permisos efectivos de `duckdb_app` (hereda de `duckdb_reader`), con
+13/13 pruebas superadas en gen4:
+
+| Operación | Resultado |
+|---|---|
+| SELECT de `analytics.mv_transactions` y `public.iceberg_tables` | Permitido |
+| SELECT de `kinesis_events`, `kinesis_rejected_events`, `kinesis_checkpoints` y `mv_refresh_log` | Denegado |
+| INSERT o UPDATE en `public.iceberg_tables`, REFRESH de la vista, CREATE en `public` | Denegado |
+| Escritura desde DuckDB sobre la base adjunta `READ_ONLY` | Rechazada por DuckDB y por la transacción de solo lectura |
+
+**Limitaciones.**
+
+- La rama PostgreSQL se lee de la vista materializada: refleja el
+  último refresco, cada 30 s. `duckdb_app` no puede leer
+  `mv_refresh_log`, así que la frescura la comprueba el operador. Un
+  `GRANT SELECT ON analytics.mv_refresh_log TO duckdb_reader` (no
+  aplicado) permitiría informarla.
+- No se comparan todavía los promedios (`average_amount`).
+- Sin manifiesto, solo se comparan las ramas entre sí: un grupo que
+  falte en ambas no se detecta.
+- La comparación con `expected.txt` usa etiquetas HH:MM; exige un
+  universo menor a 24 horas y ventanas múltiplo de 60 s.
 
 ### Estado vigente del Capstone
 
@@ -1207,7 +1352,8 @@ registro. El estado vigente es el siguiente:
 | Consumidor continuo PostgreSQL | 🔄 Probado (unitarias e integración en PostgreSQL 16 efímero); activo en gen3, sondeando ambos shards sin eventos; ingesta real pendiente |
 | Refresco periódico de la vista | 🔄 Activo en gen3 con `mv_refresh_app`, bitácora `mv_refresh_log` (migración 001); refresco posterior a nuevas filas pendiente |
 | Laboratorio gen4 (9 de diciembre) | ✅ Reconstruido con planes auditados (4 y 25 creaciones), idempotencia, job `74c5d561…` RUNNING y perfil `pipeline` saludable; reemplaza a gen3 como laboratorio activo |
-| Primer lote integrado (`lote-01`, gen4) | ✅ Publicado por fases (48 + 2 + 10); Bronze 60, PostgreSQL 49 + 7 rechazados, Iceberg 44 + 3 tardíos + 7 inválidos, 4 duplicados descartados; conciliación exacta de las ventanas cerradas y refresco posterior a nuevas filas. Recuperación, replay, conciliación DuckDB versionada y auditoría integral pendientes |
+| Primer lote integrado (`lote-01`, gen4) | ✅ Publicado por fases (48 + 2 + 10); Bronze 60, PostgreSQL 49 + 7 rechazados, Iceberg 44 + 3 tardíos + 7 inválidos, 4 duplicados descartados; conciliación exacta de las ventanas cerradas y refresco posterior a nuevas filas. Recuperación, replay y auditoría integral pendientes |
+| Conciliación híbrida DuckDB | ✅ `app/reconcile_batch.py` + `sql/validation/reconcile_batch.sql`: 19 pruebas (OK y MISMATCH); en gen4, 5 grupos OK contra ambas ramas y el esperado, con `duckdb_app` en READ_ONLY (13/13 pruebas de permisos); promedios pendientes |
 
 ## Estado de implementación
 

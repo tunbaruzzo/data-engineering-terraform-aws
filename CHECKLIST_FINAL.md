@@ -340,10 +340,10 @@ Criterios asociados: CA01, CA02, CA04, CA05, CE02.
 
 #### Consistencia analítica
 
-- [ ] [O] Generalización de consistency.sql a un conjunto de ventanas esperadas y cerradas; detectar ventanas faltantes sin filtrar solo las existentes en Iceberg. — PENDIENTE. F06-02: comentar CTE, ventanas temporales UTC y tolerancias de comparación (hoy `consistency.sql` e `iceberg_metrics.sql` no tienen comentarios).
-- [ ] [O] Confirmación de avance de Watermarks, cierre de ventanas, checkpoints, commits Iceberg y actualización de vista materializada antes de comparar. — PENDIENTE. Avance 1.5.C (08/12): productor con `--close-window`: eventos de avance en ambos shards y publicación por fases con huella (`main` → `advance` → verificación del watermark → `late_invalid`); probado sin red. Confirmación en Flink pendiente del primer lote.
-- [ ] [O] Conciliación de cantidades, importes y promedios, con alcance temporal común y tratamiento explícito de tardíos; ponderar correctamente los promedios si se agregan ventanas y evitar doble conteo. — PENDIENTE.
-- [ ] [O] Detección de diferencias entre ramas y validación cruzada mediante DuckDB. — PENDIENTE. Insumo para F06-07 (caso MISMATCH y grupo ausente).
+- [x] [O] Generalización de consistency.sql a un conjunto de ventanas esperadas y cerradas; detectar ventanas faltantes sin filtrar solo las existentes en Iceberg. — VALIDADO-CAPSTONE (09/12, gen4): nueva consulta `sql/validation/reconcile_batch.sql` (DuckDB). Usa la unión de claves de PostgreSQL, Iceberg, `late_events` y el esperado del manifiesto, indicadores de presencia antes de COALESCE y un universo UTC `[desde, hasta)` explícito. Ejecutada por `app/reconcile_batch.py`; 19 pruebas (`tests/test_reconcile_batch.py`). F06-02 cubierto en la consulta nueva (CTE, ventanas UTC y reglas de comparación comentadas). `consistency.sql` e `iceberg_metrics.sql` se conservan sin cambios como herramientas históricas.
+- [x] [O] Confirmación de avance de Watermarks, cierre de ventanas, checkpoints, commits Iceberg y actualización de vista materializada antes de comparar. — VALIDADO-CAPSTONE (09/12, gen4, `lote-01`): watermark efectivo `12:02:04.999` tras `advance`; agregados visibles en Iceberg después del checkpoint siguiente; `late_invalid` publicado recién después; refresco de la vista con 49 filas posterior a las nuevas filas. La herramienta de conciliación verifica además que Iceberg y la vista no cambien durante la lectura. Antes: PENDIENTE. Avance 1.5.C (08/12): productor con `--close-window`: eventos de avance en ambos shards y publicación por fases con huella (`main` → `advance` → verificación del watermark → `late_invalid`); probado sin red. Confirmación en Flink pendiente del primer lote.
+- [ ] [O] Conciliación de cantidades, importes y promedios, con alcance temporal común y tratamiento explícito de tardíos; ponderar correctamente los promedios si se agregan ventanas y evitar doble conteo. — EN CURSO (09/12): cantidades e importes conciliados por ventana y tipo en gen4 (5 grupos OK; PostgreSQL 47 / 131415.45 = Iceberg 44 / 123065.00 + tardíos 3 / 8350.45), con universo común, tardíos explícitos y suma de filas repetidas de Iceberg para detectar doble conteo. Falta comparar los promedios (`average_amount` de Iceberg frente a importe/conteo ponderado).
+- [x] [O] Detección de diferencias entre ramas y validación cruzada mediante DuckDB. — VALIDADO-CAPSTONE (09/12): MISMATCH demostrado en pruebas (ausencia inesperada, grupo adicional, diferencia de conteo, diferencia de 0.01, ramas coincidentes pero distintas del esperado y ventana abierta) y sobre datos reales de gen4 sin modificarlos (universo hasta 12:03 sin manifiesto: 12:02 PURCHASE 2 / 3116.16, salida 1). F06-07: caso MISMATCH, grupo ausente y selección UTC alternativa cubiertos; procedimiento en el README.
 
 #### Observabilidad
 
@@ -796,8 +796,43 @@ Las demás mejoras del checklist (deduplicación, late events, parametrización 
   | 12:01 | REFUND | 4 / 12286.03 | 4 / 12286.03 | 0 |
 
   La ventana 12:02 (2 PURCHASE de avance, 3116.16 en PostgreSQL) queda excluida por estar abierta. Iceberg guarda `total_amount` como `double`: la suma de 12:00 PURCHASE se lee 79211.29000000001; la comparación usa redondeo a centavos.
-- **Latencia observada en el emulador:** diferencia `arrival_timestamp − approximate_arrival_timestamp` con media de 4.3 s y máximo de 8.1 s, dominada por el backoff ante el cupo compartido de GetRecords. No se extrapola a AWS.
+- **Latencia observada en el emulador:** diferencia `arrival_timestamp − approximate_arrival_timestamp` con media de 4.3 s y máximo de 8.1 s. Incluye el intervalo de sondeo, la espera por limitación (backoff ante el cupo compartido de GetRecords, con 442 y 417 limitaciones acumuladas por shard) y la confirmación transaccional; no se midió la contribución de cada parte, por lo que no se atribuye toda la latencia al backoff. No se extrapola a AWS.
 - **Alcance:** primera ejecución integrada válida, con lecturas de Iceberg por DuckDB (script temporal fuera del repositorio). No es todavía la corrida definitiva de evidencias: faltan la recuperación de Flink desde checkpoint, el replay del consumidor, la consulta de conciliación versionada en DuckDB y la auditoría desde un clon limpio (1.7). No se cambió ningún ítem a `[x]` en este bloque.
+
+### Conciliación híbrida reproducible (09/12/2026)
+
+- **Consolidación previa:** commit local `492fca1` (`docs(capstone): record first end-to-end integration results`). Bronze verificado por contenido antes del commit: cada objeto se segmentó de forma unívoca en payloads del manifiesto y el multiconjunto resultó idéntico (60 registros, 56 distintos, 4 con multiplicidad 2).
+- **Implementación:**
+  - `app/reconcile_batch.py`: herramienta parametrizada, sin puertos fijos. Valida que los endpoints sean loopback, usa credenciales S3 ficticias explícitas (`test/test`) con alcance `s3://lakehouse/` y toma la metadata Iceberg vigente del catálogo JDBC con un patrón de ruta estricto.
+  - PostgreSQL se lee con `duckdb_app`, ATTACH `READ_ONLY` y sesión `default_transaction_read_only`. La contraseña sale solo de `DUCKDB_DB_PASSWORD` y se oculta en los errores.
+  - Extensiones solo con `LOAD`, sin descargas; resultados con `fetchall`, sin numpy ni pandas.
+  - Esperados derivados del manifiesto y contrastados con `expected.txt`. Los eventos de avance se excluyen por `transaction_id`, verificando que estén en PostgreSQL y fuera del universo.
+  - Control de lectura estable: `total-records` de Iceberg y filas y `max(arrival_timestamp)` de la vista, antes y después.
+  - Evidencia en un JSON nuevo, sin sobrescribir. Salidas: 0 OK, 1 MISMATCH, 2 error o lectura inestable.
+  - `sql/validation/reconcile_batch.sql`: consulta comentada (ventanas UTC alineadas al epoch como en Flink, regla `PostgreSQL = Iceberg + late_events`, importes `DOUBLE` redondeados a centavos y llevados a `DECIMAL(18,2)` antes de operar, presencia antes de COALESCE).
+  - `tests/test_reconcile_batch.py`: 19 pruebas sin red (DuckDB en memoria con tablas temporales).
+- **Permisos (`duckdb_app` hereda de `duckdb_reader`):** no falta ningún GRANT. 13/13 pruebas en gen4:
+  - Positivas: SELECT de `analytics.mv_transactions` y `public.iceberg_tables`.
+  - Negativas en PostgreSQL directo: SELECT de `kinesis_events`, `kinesis_rejected_events`, `kinesis_checkpoints` y `mv_refresh_log`; INSERT y UPDATE de `iceberg_tables`; REFRESH; CREATE en `public`.
+  - Negativas en DuckDB: INSERT sobre la base adjunta READ_ONLY y `postgres_execute` en una transacción de solo lectura.
+  - Las escrituras de prueba eran `... WHERE false` dentro de transacciones revertidas.
+  - GRANT opcional, no aplicado: `GRANT SELECT ON analytics.mv_refresh_log TO duckdb_reader;`, para que la herramienta pueda informar la frescura de la vista. Hoy la verifica el operador.
+- **Ejecución real en gen4** (DuckDB 2.0.1; `httpfs` f71cfdb4bf, `iceberg` f979b5b28a, `postgres_scanner` 8b9d0bbe8d; universo `[2026-12-09T11:59:00Z, 2026-12-09T12:02:00Z)`):
+  - Leídos: `transaction_metrics` snapshot `7086784629911831925` (4 registros); `late_events` snapshot `1875030776468605517` (3); vista con 49 filas.
+  - `expected.txt` coincide con el manifiesto. Los 2 eventos de avance están en PostgreSQL, en la ventana 12:02, fuera del universo.
+  - 5 grupos OK: PostgreSQL 47 / 131415.45 = Iceberg 44 / 123065.00 + tardíos 3 / 8350.45; diferencia 0 / 0.00; lectura estable; salida 0.
+  - Demostración sobre datos reales: universo hasta 12:03 sin manifiesto → 12:02 PURCHASE MISMATCH 2 / 3116.16, salida 1.
+  - Sin publicaciones durante la lectura: contadores del consumidor (29 + 31 leídos), checkpoints por shard, entradas de Deduplicate (53) y registros de publicación sin cambios. El conteo directo del stream con GetRecords fue rechazado por el cupo compartido del shard.
+  - Evidencias fuera del repositorio, en `capstone-runs\data-engineering-capstone-gen4\evidence-reconcile\` (salida de texto, JSON y pruebas de privilegios).
+- **Pruebas:** batería Python completa con 93 pruebas: 84 aprobadas, 9 omitidas (integración sin base efímera) y 0 fallidas.
+- **Insumos para el DAAT registrados en este bloque:**
+  - Cupo compartido de GetRecords: real en Kinesis (5 llamadas/s y 2 MB/s por shard entre consumidores estándar). En gen4 lo comparten Flink, Firehose, el consumidor y cualquier lectura de diagnóstico; incluso el conteo de verificación fue rechazado. Enhanced Fan-Out daría 2 MB/s dedicados por consumidor con costo adicional; no se implementa.
+  - Tiempos: evento (`timestamp`, gobierna ventanas y watermarks), llegada a Kinesis (`ApproximateArrivalTimestamp`), inserción analítica (`arrival_timestamp`) y procesamiento en Flink (`processed_at` en las cuarentenas). La latencia medida en PostgreSQL (media 4.3 s, máximo 8.1 s) no se descompuso por causa.
+  - Deduplicación por `transaction_id` con TTL de 24 h en tiempo de procesamiento: descarta 4 duplicados exactos; no equivale a exactly-once ante un replay sin estado.
+  - Tardíos e inválidos: persistidos en Iceberg (`late_events`, `invalid_events`) y en PostgreSQL (`kinesis_rejected_events`); los tardíos sí entran en PostgreSQL, por eso se suman al lado Iceberg al conciliar.
+  - Importes: `double` en Iceberg; se recomienda `DECIMAL(18,2)` para una evolución productiva.
+  - Laboratorio: LocalStack con `PERSISTENCE=0` y Flink sin HA; un cierre de Docker obliga a reconstruir una generación nueva.
+  - Iceberg genera un snapshot `append` vacío cada ~10 checkpoints sin datos, porque el sink de Flink avanza el checkpoint confirmado. Se observaron 4 snapshots para 1 commit con datos; en producción hace falta mantenimiento (expiración de snapshots).
 
 ### Requisitos registrados para la integración (1.6/1.7)
 
