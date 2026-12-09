@@ -85,14 +85,15 @@ def load_branches(con, events=EVENTS):
             con.execute("INSERT INTO rc_late VALUES (?, ?, ?, ?)", [tid, etype, float(amount), ts(hms)])
     for (window, etype), (count, amount) in metrics.items():
         end = window + timedelta(seconds=W)
-        con.execute("INSERT INTO rc_metrics VALUES (?, ?, ?, ?, ?)", [window, end, etype, count, amount])
+        con.execute("INSERT INTO rc_metrics VALUES (?, ?, ?, ?, ?, ?)", [window, end, etype, count, amount,
+                                                                       amount / count])
 
 
 class ReconcileSqlTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.manifest = write_manifest(self.tmp.name)
-        self.expected, self.excluded, _ = rb.expected_from_manifest(self.manifest, W)
+        self.expected, self.excluded, _ = rb.expected_from_manifests([self.manifest], W, FROM, TO)
         self.con = duckdb.connect(":memory:")
         self.con.execute("SET TimeZone = 'UTC'")
         rb.create_work_tables(self.con)
@@ -134,7 +135,7 @@ class ReconcileSqlTest(unittest.TestCase):
         # El mismo grupo extra en ambas ramas: la conciliacion entre ramas da 0, el esperado no.
         self.con.execute("INSERT INTO rc_pg VALUES ('x1', 'REFUND', 5.00, '2026-12-09 12:01:30+00')")
         self.con.execute("INSERT INTO rc_metrics VALUES ('2026-12-09 12:01:00', '2026-12-09 12:02:00', "
-                         "'REFUND', 1, 5.0)")
+                         "'REFUND', 1, 5.0, 5.0)")
         row = self.run_sql()[("12:01", "REFUND")]
         self.assertEqual((row["diff_count"], row["diff_amount"]), (0, Decimal("0.00")))
         self.assertFalse(row["in_expected"])
@@ -192,6 +193,41 @@ class ReconcileSqlTest(unittest.TestCase):
         rows = self.run_sql(has_expected=False)
         self.assertTrue(all(r["status"] == "OK" and r["expected_ok"] is None for r in rows.values()))
 
+    def test_weighted_averages_with_late_only_group(self):
+        rows = self.run_sql()
+        late_only = rows[("11:59", "PURCHASE")]
+        # Sin agregado Iceberg: el promedio combinado sale solo de los tardios (300.30 / 2).
+        self.assertEqual((late_only["pg_avg"], late_only["combined_avg"], late_only["exp_avg"]),
+                         (Decimal("150.15"), Decimal("150.15"), Decimal("150.15")))
+        self.assertEqual(rows[("12:00", "PURCHASE")]["pg_avg"], Decimal("333.43"))  # 1000.30 / 3
+        self.assertTrue(all(r["avg_branches_ok"] and r["avg_expected_ok"] for r in rows.values()))
+
+    def test_two_metric_rows_are_weighted_not_averaged(self):
+        # El grupo 12:00 PURCHASE (3 / 1000.30) llega partido en dos filas con promedios
+        # muy distintos: promediar promedios daria (0.15 + 1000.00) / 2 = 500.08.
+        self.con.execute("DELETE FROM rc_metrics WHERE event_type = 'PURCHASE' AND minute(window_start) = 0")
+        self.con.execute("INSERT INTO rc_metrics VALUES ('2026-12-09 12:00:00', '2026-12-09 12:01:00', "
+                         "'PURCHASE', 2, 0.30000000000000004, 0.15000000000000002), "
+                         "('2026-12-09 12:00:00', '2026-12-09 12:01:00', 'PURCHASE', 1, 1000.0, 1000.0)")
+        row = self.run_sql()[("12:00", "PURCHASE")]
+        self.assertEqual((row["metrics_rows"], row["combined_avg"], row["status"]), (2, Decimal("333.43"), "OK"))
+
+    def test_stored_average_incoherent_is_mismatch(self):
+        self.con.execute("UPDATE rc_metrics SET average_amount = average_amount + 0.01 WHERE event_type = 'REFUND'")
+        row = self.run_sql()[("12:00", "REFUND")]
+        self.assertEqual((row["diff_count"], row["diff_amount"]), (0, Decimal("0.00")))
+        self.assertFalse(row["metrics_avg_stored_ok"])
+        self.assertEqual(row["status"], "MISMATCH")
+        self.assertIn("promedio almacenado Iceberg", row["detail"])
+
+    def test_advance_inside_universe_counts_as_valid(self):
+        # Un lote posterior cerro la ventana 12:02: los avances de este lote pasan a ser validos.
+        to = datetime(2026, 12, 9, 12, 3)
+        expected, excluded, _ = rb.expected_from_manifests([self.manifest], W, FROM, to)
+        self.assertEqual(excluded, [])
+        by_key = {(w.strftime("%H:%M"), t): v for (w, t, *v) in expected}
+        self.assertEqual(by_key[("12:02", "PURCHASE")], [2, Decimal("15.00"), 2, Decimal("15.00"), 0, Decimal("0")])
+
     def test_excluded_ids_are_checked(self):
         checks = rb.check_excluded(self.con, FROM, TO, W)
         self.assertEqual([c["transaction_id"] for c in checks], ["adv-0", "adv-1"])
@@ -203,7 +239,7 @@ class ReconcileSqlTest(unittest.TestCase):
 class ManifestTest(unittest.TestCase):
     def test_expected_rows_and_exclusions(self):
         with tempfile.TemporaryDirectory() as tmp:
-            rows, excluded, info = rb.expected_from_manifest(write_manifest(tmp), W)
+            rows, excluded, info = rb.expected_from_manifests([write_manifest(tmp)], W, FROM, TO)
         by_key = {(w.strftime("%H:%M"), t): v for (w, t, *v) in rows}
         self.assertEqual(excluded, ["adv-0", "adv-1"])
         self.assertEqual(by_key[("11:59", "PURCHASE")],
@@ -211,15 +247,41 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual(by_key[("12:00", "REFUND")][:2], [1, Decimal("50.00")])  # duplicado no suma
         self.assertNotIn(("12:02", "PURCHASE"), by_key)
         self.assertEqual(info["records"], len(EVENTS))
+        self.assertEqual(info["postgres_rows"], 10)  # 8 unicos validos/tardios + 2 avances
+
+    def test_cumulative_manifests_accept_cross_batch_duplicate(self):
+        later = [("valid", "b1", "12:03:10", "REFUND", "40.00"),
+                 ("duplicate", "a1", "12:00:05", "PURCHASE", "0.10"),  # duplicado exacto del lote anterior
+                 ("advance", "adv2-0", "12:04:15", "PURCHASE", "1.00")]
+        with tempfile.TemporaryDirectory() as tmp:
+            first = write_manifest(tmp)
+            second = Path(tmp) / "second"
+            second.mkdir()
+            rows, excluded, info = rb.expected_from_manifests(
+                [first, write_manifest(second, later)], W, FROM, datetime(2026, 12, 9, 12, 4))
+        by_key = {(w.strftime("%H:%M"), t): v for (w, t, *v) in rows}
+        self.assertEqual(excluded, ["adv2-0"])  # solo el avance cuya ventana sigue abierta
+        self.assertEqual(by_key[("12:02", "PURCHASE")][:2], [2, Decimal("15.00")])
+        self.assertEqual(by_key[("12:00", "PURCHASE")][:2], [3, Decimal("1000.30")])  # el duplicado no suma
+        self.assertEqual(info["postgres_rows"], 12)
+
+    def test_freshness(self):
+        mv = {"rows": 49, "max_arrival_utc": "2026-12-09T13:47:53+00:00"}
+        good = {"refresh_id": 1, "finished_utc": "x", "row_count": 49, "max_arrival_utc": mv["max_arrival_utc"]}
+        self.assertTrue(rb.evaluate_freshness(good, mv, 49)["ok"])
+        self.assertFalse(rb.evaluate_freshness(None, mv)["ok"])
+        self.assertFalse(rb.evaluate_freshness({**good, "row_count": 44}, mv)["ok"])  # vista y bitacora distintas
+        self.assertFalse(rb.evaluate_freshness({**good, "max_arrival_utc": "2026-12-09T13:40:00+00:00"}, mv)["ok"])
+        self.assertFalse(rb.evaluate_freshness(good, mv, 64)["ok"])  # faltan filas de un lote nuevo
 
     def test_duplicate_must_match_original(self):
         events = EVENTS + [("duplicate", "a5", "12:01:20", "PURCHASE", "99.99")]
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(rb.ConfigError):
-            rb.expected_from_manifest(write_manifest(tmp, events), W)
+            rb.expected_from_manifests([write_manifest(tmp, events)], W, FROM, TO)
 
     def test_expected_txt_crosscheck(self):
         with tempfile.TemporaryDirectory() as tmp:
-            rows, _, _ = rb.expected_from_manifest(write_manifest(tmp), W)
+            rows, _, _ = rb.expected_from_manifests([write_manifest(tmp)], W, FROM, TO)
             txt = Path(tmp) / "expected.txt"
             lines = ["ventana tipo PG n ...",
                      "11:59   PURCHASE     2       300.30       0             0      2       300.30 True",

@@ -136,18 +136,24 @@ def sha256_file(path):
 # El manifiesto conserva el caso con el que se genero cada registro.
 # valid/out_of_order: PostgreSQL y agregados Flink.
 # late: PostgreSQL y late_events (su ventana ya estaba cerrada).
-# duplicate: copia exacta de una transaccion ya contada (no suma).
+# duplicate: copia exacta de una transaccion ya contada, en el mismo
+#   manifiesto o en uno anterior (no suma).
 # invalid:*: rechazado por ambas ramas (no suma).
-# advance: avance temporal; se excluye por transaction_id.
+# advance: evento valido de avance temporal. Si su ventana cae fuera del
+#   universo (la ultima, todavia abierta), se excluye por transaction_id;
+#   si cae dentro (un lote posterior la cerro), se agrega como valido.
+# Varios manifiestos (en orden de publicacion) dan el esperado acumulado.
 
-def expected_from_manifest(path, window_seconds):
+def expected_from_manifests(paths, window_seconds, window_from, window_to):
     groups = defaultdict(lambda: {"pg": [0, Decimal("0")], "metrics": [0, Decimal("0")],
                                   "late": [0, Decimal("0")]})
     seen = {}
     excluded = []
     cases = defaultdict(int)
-    with open(path, encoding="utf-8") as handle:
-        records = [json.loads(line) for line in handle if line.strip()]
+    records = []
+    for path in paths:
+        with open(path, encoding="utf-8") as handle:
+            records += [json.loads(line) for line in handle if line.strip()]
     for record in records:
         case = record["case"]
         cases[case] += 1
@@ -164,37 +170,68 @@ def expected_from_manifest(path, window_seconds):
         if tid in seen:
             raise ConfigError(f"transaction_id repetido sin marcar como duplicado: {tid}")
         seen[tid] = record["data"]
-        if case == "advance":
+        moment = datetime.fromisoformat(payload["timestamp"]).astimezone(timezone.utc).replace(tzinfo=None)
+        window = window_of(moment, window_seconds)
+        if case == "advance" and not window_from <= window < window_to:
             excluded.append(tid)
             continue
-        moment = datetime.fromisoformat(payload["timestamp"]).astimezone(timezone.utc).replace(tzinfo=None)
-        key = (window_of(moment, window_seconds), payload["event_type"])
+        key = (window, payload["event_type"])
         amount = Decimal(payload["amount"]).quantize(CENTS)
-        targets = ("pg", "metrics") if case in ("valid", "out_of_order") else ("pg", "late")
+        targets = ("pg", "late") if case == "late" else ("pg", "metrics")
         for target in targets:
             groups[key][target][0] += 1
             groups[key][target][1] += amount
     rows = [(w, t, g["pg"][0], g["pg"][1], g["metrics"][0], g["metrics"][1], g["late"][0], g["late"][1])
             for (w, t), g in sorted(groups.items())]
-    return rows, excluded, {"records": len(records), "cases": dict(sorted(cases.items()))}
+    # postgres_rows: transacciones validas unicas de todos los manifiestos
+    # (incluidos los avances): filas que debe mostrar la vista materializada.
+    return rows, excluded, {"records": len(records), "postgres_rows": len(seen),
+                            "cases": dict(sorted(cases.items()))}
 
 
 EXPECTED_TXT_ROW = re.compile(
     r"^(\d{2}:\d{2})\s+([A-Z_]+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+([\d.]+)\s+(\d+)\s+([\d.]+)\s+(True|False)\s*$")
 
 
-def parse_expected_txt(path):
+def parse_expected_txt(*paths):
+    """Une uno o mas expected.txt (uno por lote); un grupo repetido es un error."""
     rows = {}
-    with open(path, encoding="utf-8-sig") as handle:
-        for line in handle:
-            match = EXPECTED_TXT_ROW.match(line.strip())
-            if match:
-                hhmm, etype, pg_n, pg_a, m_n, m_a, l_n, l_a, _ = match.groups()
-                rows[(hhmm, etype)] = (int(pg_n), Decimal(pg_a).quantize(CENTS), int(m_n),
-                                       Decimal(m_a).quantize(CENTS), int(l_n), Decimal(l_a).quantize(CENTS))
-    if not rows:
-        raise ConfigError("expected.txt no contiene filas de ventana reconocibles")
+    for path in paths:
+        found = 0
+        with open(path, encoding="utf-8-sig") as handle:
+            for line in handle:
+                match = EXPECTED_TXT_ROW.match(line.strip())
+                if match:
+                    hhmm, etype, pg_n, pg_a, m_n, m_a, l_n, l_a, _ = match.groups()
+                    if (hhmm, etype) in rows:
+                        raise ConfigError(f"Grupo {hhmm} {etype} repetido entre archivos expected.txt")
+                    rows[(hhmm, etype)] = (int(pg_n), Decimal(pg_a).quantize(CENTS), int(m_n),
+                                           Decimal(m_a).quantize(CENTS), int(l_n), Decimal(l_a).quantize(CENTS))
+                    found += 1
+        if not found:
+            raise ConfigError("expected.txt no contiene filas de ventana reconocibles")
     return rows
+
+
+def evaluate_freshness(last_refresh, mv, expected_rows=None):
+    """Ultimo refresco OK frente a la vista visible (y al total esperado, si se conoce).
+
+    La vista refleja el ultimo refresco: si el refresco informa otras filas u otro
+    max(arrival_timestamp) que los visibles, o la vista no tiene las filas que
+    exigen los manifiestos, la rama PostgreSQL no corresponde a los datos esperados.
+    """
+    problems = []
+    if last_refresh is None:
+        problems.append("sin refresco OK registrado")
+    else:
+        if last_refresh["row_count"] != mv["rows"]:
+            problems.append("filas del ultimo refresco distintas de las visibles")
+        if last_refresh["max_arrival_utc"] != mv["max_arrival_utc"]:
+            problems.append("max(arrival_timestamp) del refresco distinto del visible")
+    if expected_rows is not None and mv["rows"] != expected_rows:
+        problems.append(f"la vista tiene {mv['rows']} filas y los manifiestos exigen {expected_rows}")
+    return {"last_refresh": last_refresh, "mv": mv, "expected_rows": expected_rows,
+            "ok": not problems, "problems": problems}
 
 
 def crosscheck_expected_txt(expected_rows, txt_rows, window_from, window_to):
@@ -220,7 +257,7 @@ def create_work_tables(con):
         CREATE TEMP TABLE rc_pg (transaction_id VARCHAR, event_type VARCHAR,
                                  amount DECIMAL(18, 2), event_time TIMESTAMPTZ);
         CREATE TEMP TABLE rc_metrics (window_start TIMESTAMP, window_end TIMESTAMP, event_type VARCHAR,
-                                      transaction_count BIGINT, total_amount DOUBLE);
+                                      transaction_count BIGINT, total_amount DOUBLE, average_amount DOUBLE);
         CREATE TEMP TABLE rc_late (transaction_id VARCHAR, event_type VARCHAR, amount DOUBLE,
                                    event_time TIMESTAMP);
         CREATE TEMP TABLE rc_expected (window_start TIMESTAMP, event_type VARCHAR,
@@ -356,6 +393,25 @@ def mv_state(con):
     return {"rows": count, "max_arrival_utc": max_arrival.astimezone(timezone.utc).isoformat() if max_arrival else None}
 
 
+def last_refresh(con):
+    """Ultimo refresco OK de la vista (requiere la migracion 002 para duckdb_reader)."""
+    try:
+        row = con.execute("""
+            SELECT refresh_id, finished_at, row_count, max_arrival_timestamp
+            FROM postgres_query('pg',
+                'SELECT refresh_id, finished_at, row_count, max_arrival_timestamp
+                   FROM analytics.mv_refresh_log
+                  WHERE status = ''OK'' AND view_name = ''analytics.mv_transactions''
+                  ORDER BY refresh_id DESC LIMIT 1')
+        """).fetchone()
+    except Exception:
+        raise ConfigError("No se pudo leer analytics.mv_refresh_log: aplicar la migracion 002") from None
+    if row is None:
+        return None
+    utc = lambda value: value.astimezone(timezone.utc).isoformat() if value else None  # noqa: E731
+    return {"refresh_id": row[0], "finished_utc": utc(row[1]), "row_count": row[2], "max_arrival_utc": utc(row[3])}
+
+
 def load_lab(con, locations):
     con.execute("""
         INSERT INTO rc_pg
@@ -373,7 +429,7 @@ def load_lab(con, locations):
         raise ConfigError(f"{extra} importes de PostgreSQL con mas de 2 decimales")
     con.execute(f"""
         INSERT INTO rc_metrics
-        SELECT window_start, window_end, event_type, transaction_count, total_amount
+        SELECT window_start, window_end, event_type, transaction_count, total_amount, average_amount
         FROM iceberg_scan('{locations["transaction_metrics"]}')
     """)
     con.execute(f"""
@@ -397,7 +453,8 @@ def fmt(value):
 
 def print_rows(rows):
     header = ("ventana UTC", "tipo", "PG n", "PG importe", "Ice n", "Ice importe", "tard n", "tard importe",
-              "dif n", "dif importe", "esperado", "presencia", "estado", "detalle")
+              "dif n", "dif importe", "prom PG", "prom Ice+tard", "prom esp", "esperado", "presencia",
+              "estado", "detalle")
     print(" | ".join(header))
     for r in rows:
         presence = "".join(flag for flag, on in (("P", r["in_pg"]), ("I", r["in_metrics"]),
@@ -405,6 +462,7 @@ def print_rows(rows):
         print(" | ".join(fmt(v) for v in (r["window_start_utc"][11:16], r["event_type"], r["pg_count"],
                                           r["pg_amount"], r["metrics_count"], r["metrics_amount"],
                                           r["late_count"], r["late_amount"], r["diff_count"], r["diff_amount"],
+                                          r["pg_avg"], r["combined_avg"], r["exp_avg"],
                                           r["expected_ok"], presence, r["status"], r["detail"] or "")))
 
 
@@ -430,8 +488,10 @@ def build_parser():
     parser.add_argument("--window-from", required=True, help="Inicio inclusivo del universo (ISO 8601 con zona)")
     parser.add_argument("--window-to", required=True, help="Fin exclusivo del universo (ISO 8601 con zona)")
     parser.add_argument("--window-seconds", type=int, default=60)
-    parser.add_argument("--manifest", help="manifest.jsonl del lote: esperados y eventos de avance excluidos")
-    parser.add_argument("--expected-txt", help="expected.txt independiente para contrastar con el manifiesto")
+    parser.add_argument("--manifest", action="append",
+                        help="manifest.jsonl de un lote (repetible, en orden de publicacion): esperado acumulado")
+    parser.add_argument("--expected-txt", action="append",
+                        help="expected.txt independiente de un lote (repetible) para contrastar con los manifiestos")
     parser.add_argument("--output", help="Archivo JSON nuevo con la evidencia (no se sobrescribe)")
     return parser
 
@@ -457,12 +517,13 @@ def run(argv=None):
     expected_rows, excluded, manifest_info = [], [], None
     lot_ok = True
     if args.manifest:
-        expected_rows, excluded, manifest_info = expected_from_manifest(args.manifest, args.window_seconds)
-        manifest_info["sha256"] = sha256_file(args.manifest)
+        expected_rows, excluded, manifest_info = expected_from_manifests(args.manifest, args.window_seconds,
+                                                                         window_from, window_to)
+        manifest_info["files"] = [{"path": Path(m).name, "sha256": sha256_file(m)} for m in args.manifest]
     if args.expected_txt:
-        same, derived, txt = crosscheck_expected_txt(expected_rows, parse_expected_txt(args.expected_txt),
+        same, derived, txt = crosscheck_expected_txt(expected_rows, parse_expected_txt(*args.expected_txt),
                                                      window_from, window_to)
-        manifest_info["expected_txt_sha256"] = sha256_file(args.expected_txt)
+        manifest_info["expected_txt_sha256"] = [sha256_file(t) for t in args.expected_txt]
         manifest_info["expected_txt_matches_manifest"] = same
         lot_ok &= same
 
@@ -480,6 +541,8 @@ def run(argv=None):
     locations = catalog_locations(con)
     before = {table: snapshot_info(con, location) for table, location in locations.items()}
     mv_before = mv_state(con)
+    freshness = evaluate_freshness(last_refresh(con), mv_before,
+                                   manifest_info["postgres_rows"] if manifest_info else None)
     load_lab(con, locations)
     rows = reconcile(con, window_from, window_to, args.window_seconds, bool(args.manifest))
     excluded_checks = check_excluded(con, window_from, window_to, args.window_seconds)
@@ -496,7 +559,7 @@ def run(argv=None):
 
     totals = summarize(rows)
     mismatches = [r for r in rows if r["status"] != "OK"]
-    lot_ok &= all(check["ok"] for check in excluded_checks)
+    lot_ok &= all(check["ok"] for check in excluded_checks) and freshness["ok"]
     status = "OK" if rows and not mismatches and lot_ok and stable else "MISMATCH"
     if not stable:
         status = "UNSTABLE"
@@ -509,8 +572,15 @@ def run(argv=None):
         print(f"Iceberg {table}: {info['metadata_file']} snapshot {info['snapshot_id']} "
               f"registros {info['total_records']}")
     print(f"mv_transactions: {mv_before['rows']} filas, max arrival {mv_before['max_arrival_utc']}")
+    refresh = freshness["last_refresh"] or {}
+    print(f"Frescura: ultimo refresco OK {refresh.get('refresh_id')} fin {refresh.get('finished_utc')} filas "
+          f"{refresh.get('row_count')} max arrival {refresh.get('max_arrival_utc')} -> "
+          f"{'OK' if freshness['ok'] else 'FALLO: ' + '; '.join(freshness['problems'])}")
     if manifest_info:
-        print(f"Manifiesto: {manifest_info['records']} registros, sha256 {manifest_info['sha256']}")
+        for item in manifest_info["files"]:
+            print(f"Manifiesto {item['path']}: sha256 {item['sha256']}")
+        print(f"Manifiestos: {manifest_info['records']} registros; filas PostgreSQL esperadas "
+              f"{manifest_info['postgres_rows']}")
         if "expected_txt_matches_manifest" in manifest_info:
             print(f"expected.txt coincide con el manifiesto: {manifest_info['expected_txt_matches_manifest']}")
     for check in excluded_checks:
@@ -537,7 +607,7 @@ def run(argv=None):
                              "to_exclusive": window_to.isoformat() + "Z",
                              "window_seconds": args.window_seconds},
             "iceberg_before": before, "iceberg_after": after,
-            "mv_before": mv_before, "mv_after": mv_after, "stable_read": stable,
+            "mv_before": mv_before, "mv_after": mv_after, "stable_read": stable, "freshness": freshness,
             "manifest": manifest_info, "excluded_checks": excluded_checks,
             "rows": rows, "totals": totals, "status": status,
         }

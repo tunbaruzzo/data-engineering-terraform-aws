@@ -1332,6 +1332,100 @@ Permisos efectivos de `duckdb_app` (hereda de `duckdb_reader`), con
 - La comparación con `expected.txt` usa etiquetas HH:MM; exige un
   universo menor a 24 horas y ventanas múltiplo de 60 s.
 
+### Recuperación, idempotencia, frescura y promedios (9 de diciembre de 2026)
+
+Qué se hizo: en gen4 se demostró que el pipeline se recupera de
+fallas de Flink y del consumidor sin perder ni duplicar datos. Se
+usó un segundo lote (`lote-02`) y se concilió el acumulado de los dos
+lotes después de cada prueba. Además, la conciliación incorporó la
+frescura de la vista y los promedios, que eran las dos primeras
+limitaciones de la sección anterior.
+
+**Frescura y promedios.**
+
+- La migración `sql/migrations/002_duckdb_refresh_freshness.sql`
+  otorga `SELECT` sobre `analytics.mv_refresh_log` a `duckdb_reader`.
+  Se aplica sola en una base existente, igual que la 001 (ver
+  "Migración incremental"), y Compose la monta como `03_` para las
+  instalaciones nuevas. `duckdb_app` puede leer la bitácora, pero no
+  escribirla.
+- `app/reconcile_batch.py` informa el último refresco OK y lo compara
+  con las filas y el máximo `arrival_timestamp` que muestra la vista.
+  Si se le pasan manifiestos, compara también con las filas que
+  esos lotes exigen. Una vista desactualizada da MISMATCH.
+- Los promedios son siempre ponderados: importe total dividido por
+  conteo total del grupo, nunca un promedio de promedios. Se calculan
+  para PostgreSQL, para Iceberg más tardíos y para el esperado, y se
+  comparan a centavos. Un grupo sin transacciones en una fuente tiene
+  promedio nulo, no cero. También se controla que el `average_amount`
+  almacenado por Flink coincida con su propio importe y conteo.
+- `--manifest` y `--expected-txt` se pueden repetir para conciliar el
+  acumulado de varios lotes. Un evento de avance cuenta como válido
+  cuando su ventana ya está dentro del universo (un lote posterior la
+  cerró) y se excluye cuando sigue abierta.
+
+**Secuencia de pruebas.**
+
+| Paso | Qué se hizo | Resultado |
+|---|---|---|
+| `lote-02` MAIN | 14 registros en la ventana 12:03 | La ventana 12:02 se cerró con los 2 avances de `lote-01`, como se esperaba; la 12:03 quedó abierta en el estado del checkpoint |
+| Falla del TaskManager | `docker stop` y `docker start` del mismo contenedor | Mismo JobID; restaurado desde `chk-66`; RUNNING en ~81 s; checkpoints nuevos, sin relectura de la fuente |
+| Duplicado de `lote-01` | Payload y `transaction_id` originales, después de la recuperación | Descartado en Flink (`duplicateEventsDiscarded` 1, `lateEvents` 0) y en PostgreSQL (1 fila por `transaction_id`) |
+| `lote-02` ADVANCE | 1 evento por shard | Ventana 12:03 completa (9 PURCHASE y 4 REFUND), así que el estado sobrevivió a la falla |
+| Restauración manual | Cancelación del job, Submit con `-RestoreFromCheckpoint .../chk-71` (`no_claim`, sin descartar estado, mismo JAR) | Nuevo job `82d67a56…` restaurado desde `chk-71`, sin excepciones ni relectura |
+| SIGKILL del consumidor | `docker kill --signal KILL` y arranque del mismo contenedor | Retoma con `AFTER_SEQUENCE_NUMBER` desde los checkpoints persistidos; sin filas nuevas |
+| Replay del consumidor | Respaldo y borrado de la fila de checkpoint del shard 1; arranque | 38 registros releídos desde `TRIM_HORIZON`; 0 válidos y 0 rechazados nuevos; checkpoint restablecido en la posición respaldada |
+
+Después de cada paso se ejecutó la conciliación acumulada, sobre el
+universo `[11:59, 12:04)` con los manifiestos de `lote-01`,
+`lote-02` y el duplicado. Los 8 grupos dieron OK en conteo, importe,
+promedios, presencia y frescura:
+
+```text
+PostgreSQL 62 / 169278.50 = Iceberg 59 / 160928.05 + tardíos 3 / 8350.45
+```
+
+Procedimiento de restauración manual de Flink:
+
+1. Tomar el último checkpoint completado (`/jobs/<id>/checkpoints`) y
+   confirmar `delete_on_cancellation: false`.
+2. Cancelar solo el job del laboratorio (`PATCH /jobs/<id>?mode=cancel`).
+3. Verificar que `chk-<n>/_metadata` sea legible.
+4. Ejecutar `Submit-CapstoneFlinkJob.ps1` primero en modo `Plan` y
+   después en modo `Submit`, en ambos casos con
+   `-RestoreFromCheckpoint /opt/flink/checkpoints/<id>/chk-<n>`.
+
+El script rechaza la restauración si hay un job activo y nunca usa
+`allowNonRestoredState`. Si la restauración falla, no se envía un job
+vacío.
+
+**Qué aprendimos (insumo del DAAT).**
+
+- El estado de deduplicación y el de las ventanas abiertas se
+  restauran con el checkpoint. El watermark no: se regenera con los
+  registros nuevos. Hasta que vuelve a avanzar, un evento de una
+  ventana ya emitida no se clasifica como tardío y produce una fila
+  adicional en Iceberg. La conciliación lo detecta, porque informa
+  `metrics_rows`.
+- El `idleness` de 30 s deja avanzar el watermark con el shard activo
+  cuando el otro no recibe datos. Baja la latencia de cierre, pero
+  convierte en tardío a un evento retrasado del shard inactivo.
+- En el laboratorio no hay HA del JobManager y hay un único
+  TaskManager: el job espera en RESTARTING hasta que vuelve un
+  TaskManager.
+
+**Limitaciones.**
+
+- El SIGKILL del consumidor ocurrió sin trabajo pendiente, así que no
+  se afirma que haya cortado una transacción en curso. La reversión
+  de una transacción interrumpida está cubierta por las pruebas de
+  integración sobre base efímera.
+- Durante el replay, los válidos releídos se cuentan como `duplicates`
+  y no como `replayed`. Es una cuestión de cómo se nombra la métrica;
+  los datos no cambian.
+- Pruebas hechas en LocalStack con un único TaskManager; los tiempos
+  no se extrapolan a AWS.
+
 ### Estado vigente del Capstone
 
 La tabla de la sección "Estado de implementación" refleja el
@@ -1353,7 +1447,9 @@ registro. El estado vigente es el siguiente:
 | Refresco periódico de la vista | 🔄 Activo en gen3 con `mv_refresh_app`, bitácora `mv_refresh_log` (migración 001); refresco posterior a nuevas filas pendiente |
 | Laboratorio gen4 (9 de diciembre) | ✅ Reconstruido con planes auditados (4 y 25 creaciones), idempotencia, job `74c5d561…` RUNNING y perfil `pipeline` saludable; reemplaza a gen3 como laboratorio activo |
 | Primer lote integrado (`lote-01`, gen4) | ✅ Publicado por fases (48 + 2 + 10); Bronze 60, PostgreSQL 49 + 7 rechazados, Iceberg 44 + 3 tardíos + 7 inválidos, 4 duplicados descartados; conciliación exacta de las ventanas cerradas y refresco posterior a nuevas filas. Recuperación, replay y auditoría integral pendientes |
-| Conciliación híbrida DuckDB | ✅ `app/reconcile_batch.py` + `sql/validation/reconcile_batch.sql`: 19 pruebas (OK y MISMATCH); en gen4, 5 grupos OK contra ambas ramas y el esperado, con `duckdb_app` en READ_ONLY (13/13 pruebas de permisos); promedios pendientes |
+| Conciliación híbrida DuckDB | ✅ `app/reconcile_batch.py` + `sql/validation/reconcile_batch.sql`: 19 pruebas (OK y MISMATCH); en gen4, 5 grupos OK contra ambas ramas y el esperado, con `duckdb_app` en READ_ONLY (13/13 pruebas de permisos). Frescura (migración 002) y promedios ponderados incorporados: 25 pruebas; acumulado de `lote-01` + `lote-02` con 8 grupos OK |
+| Recuperación de Flink | ✅ Automática (falla del TaskManager, mismo JobID, `chk-66`) y manual (cancelación y Submit con `-RestoreFromCheckpoint`, `chk-71`, job `82d67a56…`) en gen4, sin pérdida ni duplicación |
+| Recuperación e idempotencia del consumidor | ✅ SIGKILL con reanudación desde checkpoint y replay desde `TRIM_HORIZON` de un shard sin filas nuevas; duplicado entre lotes descartado en ambas ramas |
 
 ## Estado de implementación
 

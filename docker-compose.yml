@@ -68,6 +68,8 @@ services:
       # Capstone: migracion incremental (bitacora de refrescos y permisos).
       # En bases existentes se aplica aparte: el init solo corre con volumen vacio.
       - ./sql/migrations/001_capstone_pipeline.sql:/docker-entrypoint-initdb.d/02_capstone_pipeline.sql:ro
+      # Capstone: lectura de mv_refresh_log para la conciliacion DuckDB (frescura).
+      - ./sql/migrations/002_duckdb_refresh_freshness.sql:/docker-entrypoint-initdb.d/03_duckdb_refresh_freshness.sql:ro
       - ./sql/postgres/99_set_passwords.sh:/docker-entrypoint-initdb.d/99_set_passwords.sh:ro
 
     healthcheck:

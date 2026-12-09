@@ -85,7 +85,14 @@ metrics_groups AS (
         sum(CAST(round(total_amount, 2) AS DECIMAL(18, 2))) AS metrics_amount,
         -- Control de semantica: cada fila debe medir exactamente una ventana.
         bool_and(epoch_us(window_end) - epoch_us(window_start)
-                 = $window_seconds * 1000000)              AS metrics_window_ok
+                 = $window_seconds * 1000000)              AS metrics_window_ok,
+        -- Coherencia del promedio almacenado por Flink con su propia fila:
+        -- average_amount = total_amount / transaction_count, a centavos.
+        -- Una fila con conteo 0 o nulo es incoherente por definicion.
+        bool_and(transaction_count > 0
+                 AND CAST(round(average_amount, 2) AS DECIMAL(18, 2))
+                     = CAST(round(total_amount / transaction_count, 2) AS DECIMAL(18, 2)))
+                                                           AS metrics_avg_stored_ok
     FROM rc_metrics
     WHERE window_start >= $window_from AND window_start < $window_to
     GROUP BY ALL
@@ -148,6 +155,7 @@ joined AS (
         coalesce(m.metrics_amount, CAST(0 AS DECIMAL(18, 2)))   AS metrics_amount,
         coalesce(m.metrics_rows, 0)                             AS metrics_rows,
         coalesce(m.metrics_window_ok, TRUE)                     AS metrics_window_ok,
+        coalesce(m.metrics_avg_stored_ok, TRUE)                 AS metrics_avg_stored_ok,
         coalesce(l.late_count, 0)                               AS late_count,
         coalesce(l.late_amount, CAST(0 AS DECIMAL(18, 2)))      AS late_amount,
         e.exp_pg_count, e.exp_pg_amount,
@@ -185,8 +193,35 @@ checked AS (
                   AND in_pg      = (exp_pg_count > 0)
                   AND in_metrics = (exp_metrics_count > 0)
                   AND in_late    = (exp_late_count > 0)
-        END AS presence_ok
+        END AS presence_ok,
+        -- Promedios PONDERADOS: siempre importe total / conteo total del
+        -- grupo, nunca promedio de promedios (Iceberg puede tener varias
+        -- filas por grupo y los tardios no estan en average_amount).
+        -- Conteo 0 => promedio NULL (grupo ausente en esa fuente); se compara
+        -- con IS NOT DISTINCT FROM para que NULL = NULL sea coherente.
+        -- La division se hace en DOUBLE con importes DECIMAL exactos y se
+        -- redondea a centavos con la misma expresion en todas las columnas.
+        CASE WHEN pg_count > 0 THEN
+             CAST(round(CAST(pg_amount AS DOUBLE) / pg_count, 2) AS DECIMAL(18, 2))
+        END AS pg_avg,
+        CASE WHEN metrics_count + late_count > 0 THEN
+             CAST(round(CAST(metrics_amount + late_amount AS DOUBLE) / (metrics_count + late_count), 2)
+                  AS DECIMAL(18, 2))
+        END AS combined_avg,
+        CASE WHEN exp_pg_count > 0 THEN
+             CAST(round(CAST(exp_pg_amount AS DOUBLE) / exp_pg_count, 2) AS DECIMAL(18, 2))
+        END AS exp_avg
     FROM joined
+),
+
+averaged AS (
+    SELECT
+        *,
+        pg_avg IS NOT DISTINCT FROM combined_avg AS avg_branches_ok,
+        CASE WHEN NOT $has_expected THEN NULL
+             ELSE pg_avg IS NOT DISTINCT FROM exp_avg
+        END AS avg_expected_ok
+    FROM checked
 )
 
 SELECT
@@ -200,8 +235,12 @@ SELECT
     exp_pg_count, exp_pg_amount,
     exp_metrics_count, exp_metrics_amount,
     exp_late_count, exp_late_amount,
+    pg_avg, combined_avg, exp_avg,
+    metrics_avg_stored_ok, avg_branches_ok, avg_expected_ok,
     expected_ok, presence_ok,
     CASE WHEN diff_count = 0 AND diff_amount = 0 AND metrics_window_ok
+              AND metrics_avg_stored_ok AND avg_branches_ok
+              AND coalesce(avg_expected_ok, TRUE)
               AND coalesce(expected_ok, TRUE) AND coalesce(presence_ok, TRUE)
          THEN 'OK' ELSE 'MISMATCH'
     END AS status,
@@ -209,9 +248,12 @@ SELECT
         CASE WHEN diff_count <> 0 THEN 'conteo entre ramas' END,
         CASE WHEN diff_amount <> 0 THEN 'importe entre ramas' END,
         CASE WHEN NOT metrics_window_ok THEN 'tamano de ventana Iceberg' END,
+        CASE WHEN NOT metrics_avg_stored_ok THEN 'promedio almacenado Iceberg' END,
+        CASE WHEN NOT avg_branches_ok THEN 'promedio entre ramas' END,
+        CASE WHEN avg_expected_ok = FALSE THEN 'promedio esperado' END,
         CASE WHEN expected_ok = FALSE AND NOT in_expected THEN 'grupo no esperado' END,
         CASE WHEN expected_ok = FALSE AND in_expected THEN 'difiere del esperado' END,
         CASE WHEN presence_ok = FALSE AND in_expected THEN 'presencia inesperada o ausencia' END
     ) AS detail
-FROM checked
+FROM averaged
 ORDER BY window_start, event_type
