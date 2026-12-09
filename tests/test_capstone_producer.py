@@ -126,6 +126,85 @@ class TestGeneration(unittest.TestCase):
                     cp.generate_batch(cp.GenerationConfig(**{"base_time": BASE, **kwargs}))
 
 
+CLOSE = cp.GenerationConfig(**{**FULL.__dict__, "close_window": True, "advance_per_shard": 2})
+
+
+class TestCloseWindow(unittest.TestCase):
+
+    def setUp(self):
+        self.records = cp.generate_batch(CLOSE)
+
+    def test_batch_consistency(self):
+        self.assertEqual(cp.validate_batch(self.records, CLOSE), [])
+
+    def test_advance_events_cover_both_hash_halves(self):
+        advance = [r for r in self.records if r["case"] == "advance"]
+        self.assertEqual(len(advance), 4)
+        self.assertEqual(sorted(r["hash_half"] for r in advance), ["lower", "lower", "upper", "upper"])
+        for r in advance:
+            self.assertEqual(r["partition_key"], r["transaction_id"])
+            self.assertEqual(r["hash_half"], r["target_half"])
+            self.assertTrue(cp.is_contract_event(json.loads(r["data"])))
+        ids = [r["transaction_id"] for r in advance]
+        self.assertEqual(len(set(ids)), 4)
+        self.assertFalse(set(ids) & {r["transaction_id"] for r in self.records if r["case"] != "advance"})
+
+    def test_advance_closes_last_target_window(self):
+        # Calculo independiente: ultima ventana de la fase main (epoch alineado).
+        main_ms = [cp.to_ms(cp.parse_ts(json.loads(r["data"])["timestamp"]))
+                   for r in self.records if r["phase"] == "main"]
+        last_end = (max(main_ms) // 60000 + 1) * 60000
+        for r in self.records:
+            if r["case"] == "advance":
+                ts = cp.to_ms(cp.parse_ts(r["event_time"]))
+                # Watermark de Flink = ts - desorden - 1 ms; la ventana [s, e) dispara con wm >= e - 1.
+                self.assertGreaterEqual(ts - CLOSE.watermark_seconds * 1000 - 1, last_end - 1)
+                self.assertGreaterEqual(ts, last_end)  # fuera de las ventanas objetivo
+        summary = cp.summarize(self.records, CLOSE)
+        self.assertEqual(summary["target_windows"]["end"], cp.format_ts(cp.from_ms(last_end)))
+        self.assertGreaterEqual(cp.parse_ts(summary["advance"]["window_start"]),
+                                cp.parse_ts(summary["target_windows"]["end"]))
+
+    def test_phases_order_and_counts(self):
+        summary = cp.summarize(self.records, CLOSE)
+        self.assertEqual(summary["phases"], {"main": 60 + 5 + 6, "advance": 4, "late_invalid": 4 + 7})
+        self.assertEqual(summary["records"], 60 + 5 + 6 + 4 + 7 + 4)
+        # El avance cuenta en los registros publicados pero no en las transacciones de las ventanas.
+        self.assertEqual(summary["unique_valid_transactions"], 70)
+        last_main = max(r["seq"] for r in self.records if r["phase"] == "main")
+        self.assertTrue(all(r["seq"] > last_main for r in self.records if r["case"] == "advance"))
+
+    def test_reproducible_fingerprint(self):
+        again = cp.generate_batch(CLOSE)
+        self.assertEqual(self.records, again)
+        self.assertEqual(cp.batch_fingerprint(self.records), cp.batch_fingerprint(again))
+        other = cp.generate_batch(cp.GenerationConfig(**{**CLOSE.__dict__, "seed": 8}))
+        self.assertNotEqual(cp.batch_fingerprint(self.records), cp.batch_fingerprint(other))
+        # Sin cierre, la fase main es identica salvo por el avance agregado al final.
+        plain = cp.generate_batch(FULL)
+        self.assertEqual([r for r in self.records if r["case"] != "advance"][:len(plain)], plain)
+
+    def test_select_phase(self):
+        fp = cp.batch_fingerprint(self.records)
+        self.assertEqual(cp.select_phase(self.records, "all", None), self.records)
+        parts = [cp.select_phase(self.records, phase, fp) for phase in cp.PHASES]
+        self.assertEqual(sum(len(p) for p in parts), len(self.records))
+        self.assertEqual({r["case"] for r in parts[1]}, {"advance"})
+        self.assertEqual({r["case"] for r in parts[2]}, {"late", "invalid"})
+        with self.assertRaises(ValueError):
+            cp.select_phase(self.records, "advance", None)
+        with self.assertRaises(ValueError):
+            cp.select_phase(self.records, "advance", "0" * 64)
+        with self.assertRaises(ValueError):
+            plain = cp.generate_batch(FULL)
+            cp.select_phase(plain, "advance", cp.batch_fingerprint(plain))
+
+    def test_advance_parameter_bounds(self):
+        for value in (0, 101):
+            with self.assertRaises(ValueError):
+                cp.GenerationConfig(**{**CLOSE.__dict__, "advance_per_shard": value}).check()
+
+
 class TestIsolation(unittest.TestCase):
 
     def test_endpoint_is_always_loopback(self):
@@ -195,6 +274,20 @@ class TestCommandLine(unittest.TestCase):
                 with mock.patch("sys.stderr", new_callable=io.StringIO):
                     self.assertEqual(cp.main(argv), 1)
 
+    def test_generate_close_window_reports_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "lote.jsonl"
+            argv = ["generate", "--count", "12", "--seed", "1", "--base-time", "2026-12-08T12:00:00+00:00",
+                    "--late", "1", "--close-window", "--output", str(out)]
+            stdout = io.StringIO()
+            with mock.patch("boto3.Session", side_effect=AssertionError("sin red")), \
+                    mock.patch("subprocess.run", side_effect=AssertionError("sin docker")), \
+                    mock.patch("sys.stdout", stdout):
+                self.assertEqual(cp.main(argv), 0)
+            records = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(sum(r["case"] == "advance" for r in records), 2)
+            self.assertIn(cp.batch_fingerprint(records), stdout.getvalue())
+
     def test_publish_guards_before_network(self):
         base = ["publish", "--count", "5", "--base-time", "2026-12-08T12:00:00+00:00"]
         attempts = (
@@ -203,6 +296,12 @@ class TestCommandLine(unittest.TestCase):
             base + ["--project", "data-engineering-capstone-gen3", "--localstack-port", "4570"],
             base + ["--project", "data-engineering-capstone-gen3", "--localstack-port", "4570",
                     "--confirm-publish", "--invalid", "1", "--publish-log", "x.jsonl"],
+            # Fase parcial sin huella o con huella ajena: rechazada antes de la red.
+            base + ["--project", "data-engineering-capstone-gen3", "--localstack-port", "4570",
+                    "--confirm-publish", "--close-window", "--phase", "advance", "--publish-log", "x.jsonl"],
+            base + ["--project", "data-engineering-capstone-gen3", "--localstack-port", "4570",
+                    "--confirm-publish", "--close-window", "--phase", "advance",
+                    "--expect-fingerprint", "0" * 64, "--publish-log", "x.jsonl"],
         )
         for argv in attempts:
             with self.subTest(argv=argv[5:]):

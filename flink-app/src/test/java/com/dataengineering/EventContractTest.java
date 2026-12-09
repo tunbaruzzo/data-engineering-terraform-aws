@@ -10,6 +10,7 @@ import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -49,32 +50,44 @@ class EventContractTest {
         assertEquals(VALID, event.rawPayload);
     }
 
+    /**
+     * Fixture compartido con las pruebas Python (tests/fixtures/contract_cases.jsonl):
+     * mismos payloads y mismos resultados esperados, declarados en el fixture.
+     */
     @Test
-    void producerBatchIsClassifiedLikeTheProducer() throws Exception {
+    void sharedContractFixtureMatchesExpectedResults() throws Exception {
         ObjectMapper mapper = new ObjectMapper();
-        List<JsonNode> records = new ArrayList<>();
+        List<JsonNode> cases = new ArrayList<>();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(
-                getClass().getResourceAsStream("/producer-batch.jsonl"), StandardCharsets.UTF_8))) {
+                getClass().getResourceAsStream("/contract_cases.jsonl"), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                records.add(mapper.readTree(line));
+                if (!line.isBlank()) {
+                    cases.add(mapper.readTree(line));
+                }
             }
         }
-        assertEquals(46, records.size());
-        int invalid = 0;
-        for (JsonNode record : records) {
-            ParsedEvent event = EventContract.parse(record.get("data").asText());
-            String producerCase = record.get("case").asText();
-            if ("invalid".equals(producerCase)) {
-                invalid++;
-                assertFalse(event.valid, record.toString());
-                assertEquals(PRODUCER_KINDS.get(record.get("invalid_kind").asText()), event.reason);
-            } else {
-                assertTrue(event.valid, record.toString());
-                assertEquals(record.get("transaction_id").asText(), event.transactionId);
+        int producerInvalid = 0;
+        for (JsonNode c : cases) {
+            String id = c.get("id").asText();
+            ParsedEvent event = c.has("payload_b64")
+                    ? EventContract.parse(Base64.getDecoder().decode(c.get("payload_b64").asText()))
+                    : EventContract.parse(c.get("payload").asText().getBytes(StandardCharsets.UTF_8));
+            assertEquals(c.get("expected_valid").asBoolean(), event.valid, id);
+            JsonNode reason = c.get("expected_reason");
+            assertEquals(reason.isNull() ? null : reason.asText(), event.reason, id);
+            if (event.valid) {
+                assertEquals(c.get("expected_transaction_id").asText(), event.transactionId, id);
+                assertEquals(c.get("expected_event_time_ms").asLong(), event.eventTimeMs.longValue(), id);
+            }
+            if (id.startsWith("producer_invalid_")) {
+                producerInvalid++;
+                String kind = id.substring("producer_invalid_".length());
+                assertEquals(PRODUCER_KINDS.get(kind), event.reason, id);
             }
         }
-        assertEquals(7, invalid);
+        assertEquals(7, producerInvalid);
+        assertTrue(cases.stream().anyMatch(c -> c.get("expected_valid").asBoolean()));
     }
 
     @Test

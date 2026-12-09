@@ -751,6 +751,356 @@ arranque del proceso): la condición que había originado el fallo.
 Esto valida el arranque y el checkpointing en reposo. El
 procesamiento de eventos sigue pendiente.
 
+### Rama analítica continua: consumidor, contrato común y refresco de la vista
+
+**Qué cambia.** La rama Kinesis → PostgreSQL deja de ser un script
+por lotes de la Pre-entrega 06 y pasa a ser un servicio continuo
+(recomendaciones F06-04 y F06-05). Se suman un refresco periódico y
+auditado de `analytics.mv_transactions` y un contrato de eventos
+único para Flink y Python. El productor incorpora el cierre
+controlado de ventanas. Los cuatro componentes se diseñaron para
+validar juntos el primer lote integrado.
+
+#### Contrato común de eventos
+
+- `common/event_contract.py` implementa en Python las mismas
+  reglas, en el mismo orden, que `EventContract.java`. Lo usan el
+  consumidor y el productor.
+- `tests/fixtures/contract_cases.jsonl` contiene 31 casos: 8 válidos
+  y 23 inválidos, entre ellos los 7 tipos que genera el productor.
+  Cada caso declara su resultado esperado escrito a mano (válido,
+  motivo, `transaction_id` canónico y event time en ms). Ese
+  resultado no lo calcula el validador bajo prueba.
+- El mismo archivo lo leen la prueba JUnit
+  (`EventContractTest.sharedContractFixtureMatchesExpectedResults`,
+  vía `testResources` del `pom.xml`), `tests/test_event_contract.py`
+  y `tests/test_ingest_consumer.py`.
+- Los 31 casos coinciden en ambos lenguajes. No hizo falta modificar
+  la lógica Java validada.
+
+| Motivo de rechazo | Regla |
+|---|---|
+| `malformed_utf8`, `malformed_json`, `not_an_object` | Bytes no UTF-8, JSON inválido (incluye `NaN`) o un valor que no es objeto |
+| `field_set_mismatch` | Los campos deben ser exactamente los seis del contrato |
+| `invalid_text_field` | Texto vacío o de otro tipo |
+| `unknown_event_type`, `wrong_currency` | Tipo no admitido; moneda distinta de `ARS` |
+| `invalid_amount_type`, `amount_out_of_range` | Importe no numérico o fuera de rango |
+| `invalid_timestamp`, `timestamp_not_utc` | ISO 8601 extendido no interpretable; desplazamiento distinto de UTC |
+| `invalid_transaction_id` | No es un UUID |
+
+Python se restringe deliberadamente al formato extendido que
+acepta Java. `fromisoformat` aceptaría variantes como `+0000` o la
+coma decimal, y `uuid.UUID` aceptaría un entero; ambos lenguajes
+las rechazan.
+
+#### Cierre de ventanas en el productor
+
+**Por qué.** Flink emite una ventana de evento solo cuando el
+watermark la supera:
+
+- Watermark = máximo event time − desorden − 1 ms.
+- Se toma el **mínimo entre los dos shards**.
+
+Al terminar un lote, la última ventana queda abierta y los
+tardíos no se pueden clasificar como tales. Por eso
+`--close-window` agrega eventos válidos de **avance temporal**,
+uno por mitad del espacio de hash (ambos shards), con
+`event_time ≥ fin de la última ventana objetivo + watermark +
+margen`.
+
+**Fases.** El lote se separa en fases que se publican por
+separado, en este orden:
+
+1. `main`: válidos, duplicados y fuera de orden.
+2. `advance`: eventos de avance temporal.
+3. Verificación del watermark en Flink (paso manual entre fases).
+4. `late_invalid`: tardíos e inválidos.
+
+- Cada fase se publica con `--phase <fase>` y
+  `--expect-fingerprint <huella>`.
+- La huella (SHA256 de secuencia, fase, partition key y datos) la
+  informa `generate`. Garantiza que cada invocación regenera
+  exactamente el mismo lote; sin ella, una fase parcial se
+  rechaza.
+
+**Cómo se informa.** Los eventos de avance:
+
+- se identifican por UUID en el manifiesto (`advance.transaction_ids`);
+- cuentan como registros publicados y llegan a Bronze;
+- quedan **fuera** de las ventanas objetivo (`target_windows`).
+
+El resumen informa además:
+
+- `late_event_windows`: las ventanas de los tardíos;
+- `expected_watermark_at_least`: el watermark mínimo esperado.
+
+```powershell
+.\.venv\Scripts\python.exe -I -B producer\capstone_producer.py generate --count 40 --seed 2026 --base-time 2026-12-08T12:00:00+00:00 --duplicates 4 --out-of-order 4 --late 3 --invalid 7 --close-window
+```
+
+#### Consumidor continuo (`ingest-consumer/consumer_kinesis_postgres.py`)
+
+| Aspecto | Implementación |
+|---|---|
+| Bucle | Un único proceso recorre todos los shards, sin hilos ni frameworks, y reutiliza `NextShardIterator`. Pausa configurable ≥ 0,2 s (límite de 5 GetRecords/s por shard). Shards redescubiertos periódicamente |
+| Posición inicial | `AFTER_SEQUENCE_NUMBER` desde el checkpoint persistido; `TRIM_HORIZON` si no existe |
+| Iterador vencido | `ExpiredIteratorException` → nuevo iterador desde el checkpoint **persistido**, nunca desde memoria |
+| Transacción | Por cada respuesta de GetRecords, una transacción: válidos (`kinesis_events`) + inválidos (`kinesis_rejected_events`, con motivo, bytes crudos y stream/shard/secuencia) + checkpoint del último registro. La fila del checkpoint se bloquea (`FOR UPDATE`) y el checkpoint es monótono |
+| Rollback o resultado incierto | Si la transacción falla, incluso durante el COMMIT, la posición en memoria se descarta y se relee el checkpoint persistido. Lo ya confirmado se omite por secuencia y lo demás se reinserta sin duplicar |
+| Idempotencia | `ON CONFLICT DO NOTHING` por (stream, shard, secuencia) y por (stream, `transaction_id`) |
+| Reintentos | Errores transitorios (red, PostgreSQL clase 08/40/53/57P, fallos internos de Kinesis): backoff exponencial con jitter completo y límite de intentos consecutivos (8 por defecto); al agotarse, sale con código 75 |
+| Límite de cupo | `ProvisionedThroughputExceededException`: backoff solo para ese shard, contador `throttled`, sin cortar la vuelta ni contar para el límite |
+| Errores permanentes | Stream inexistente, acceso denegado, SQLSTATE 28/42/22/23, configuración: salida inmediata con código 78, sin descartar registros |
+| Detención | Ctrl+C o SIGTERM: termina la transacción en curso, registra estadísticas finales y sale con 0 |
+| Instancia única | Candado consultivo de sesión por stream (`pg_try_advisory_lock`) |
+| Aislamiento | Solo dos topologías: equipo local (loopback, puerto explícito) o red Compose (`localstack:4566`, `postgres:5432`), y no se pueden mezclar. Rechaza otro destino, HTTPS, credenciales en la URL, proxies o un usuario distinto de `ingestion_app`. Usa credenciales ficticias, metadata EC2 deshabilitada y verifica la cuenta STS `000000000000` antes de leer |
+
+**Payload almacenado.** El JSONB conserva todos los campos del
+evento. Solo `transaction_id` y `timestamp` se guardan en forma
+canónica: UUID en minúsculas e ISO 8601 UTC truncado a
+microsegundos, como en el contrato. Así los casts de
+`mv_transactions` nunca fallan ni redondean distinto que Flink. El
+payload original íntegro queda en Bronze.
+
+**Deduplicación: alcance distinto al de Flink.** En PostgreSQL la
+restricción única por `transaction_id` **no vence**. Flink
+deduplica con un TTL de 24 h en tiempo de procesamiento. Son
+equivalentes solo si un duplicado llega dentro de ese TTL. Un
+duplicado más tardío sería descartado por PostgreSQL y agregado por
+Flink.
+
+#### Refresco periódico de la vista (`scripts/refresh_materialized_view.py`)
+
+- Es un proceso independiente que se conecta con `mv_refresh_app`
+  (hereda `mv_refresh_owner`, propietario de la vista). Ingesta y
+  refresco usan roles separados.
+- Cada intervalo (30 s por defecto, configurable entre 5 y 3600 s)
+  ejecuta `REFRESH MATERIALIZED VIEW CONCURRENTLY`. Los lectores
+  siguen viendo la versión anterior mientras se recalcula.
+
+**Requisitos de PostgreSQL 16.** La migración los comprueba antes
+de aplicarse:
+
+- vista poblada;
+- índice único sin expresiones ni predicado
+  (`idx_mv_transactions_unique`);
+- refresco por el propietario o un rol que lo herede.
+
+**Auditoría.** El REFRESH, el conteo de filas, el máximo
+`arrival_timestamp` y la fila `OK` en `analytics.mv_refresh_log`
+ocurren en **una misma transacción**. Si cualquiera falla, se
+revierte todo: nunca queda un OK sin refresco. El fallo se registra
+como `FAILED` en otra transacción, con clase de error y SQLSTATE.
+
+**Concurrencia.** Un candado consultivo de transacción evita
+refrescos simultáneos. Si otro refresco está en curso, el intento
+se omite y no se registra en la bitácora.
+
+| Permiso efectivo (comprobado) | `ingestion_app` | `mv_refresh_app` | `analytics_reader` |
+|---|---|---|---|
+| INSERT en `kinesis_events` / `kinesis_rejected_events` | ✅ | ❌ | ❌ |
+| SELECT del payload o de los rechazados | ❌ | payload sí (heredado: lo necesita el REFRESH) | ❌ |
+| REFRESH de `mv_transactions` | ❌ | ✅ | ❌ |
+| INSERT en `mv_refresh_log` | ❌ | ✅ | ❌ |
+| SELECT / UPDATE / DELETE en `mv_refresh_log` | ❌ | ❌ | SELECT ✅ |
+| `SET ROLE mv_refresh_owner` | — | ❌ | — |
+
+#### Migración incremental (`sql/migrations/001_capstone_pipeline.sql`)
+
+- **Qué hace.** Crea `analytics.mv_refresh_log`: restricciones de
+  estado y de resultado, e índice por inicio. Otorga INSERT a
+  `mv_refresh_owner` y SELECT a `analytics_reader`. Lleva
+  comentarios SQL de cada bloque (F06-02).
+- **Alcance.** Es idempotente y no destructiva: no borra, no
+  reescribe datos y no recrea la vista. El consumidor no recibe
+  permisos nuevos. La columna identidad no requiere permisos sobre
+  su secuencia; se comprobó en PostgreSQL 16.
+- **Instalación nueva.** Compose la monta como
+  `/docker-entrypoint-initdb.d/02_capstone_pipeline.sql`, después
+  del init de la PE06 y antes de las contraseñas.
+- **Base existente.** Los scripts de init no vuelven a correr. Se
+  aplica solo la migración, sin repetir el init:
+
+```bash
+docker exec -i <proyecto>-postgres-1 sh -c 'psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' < sql/migrations/001_capstone_pipeline.sql
+```
+
+#### Observabilidad
+
+El consumidor emite líneas JSON, solo con metadatos: nunca
+payloads, `transaction_id` ni credenciales.
+
+- Por lote confirmado: leídos, insertados, duplicados, rechazados,
+  relecturas y checkpoint.
+- Cada 30 s, por shard: leídos, válidos, duplicados, inválidos,
+  último checkpoint, `MillisBehindLatest`, reintentos, errores,
+  limitaciones de cupo, iteradores vencidos y resincronizaciones.
+
+Las cuatro medidas temporales se distinguen:
+
+| Medida | Qué mide | Dónde |
+|---|---|---|
+| Atraso del consumidor | Distancia a la punta del shard (`MillisBehindLatest`) | Log del consumidor |
+| Llegada | Commit en PostgreSQL − `ApproximateArrivalTimestamp` del último registro del lote | Log del consumidor; `ingestion_lag_seconds` en la vista |
+| Latencia de extremo a extremo | Commit − event time del evento más reciente del lote | Log del consumidor; `end_to_end_latency_seconds` en la vista |
+| Frescura de la vista | Fin del refresco − máximo `arrival_timestamp` visible | `mv_refresh_log` y log del refresco |
+
+En la vista, `end_to_end_latency_seconds` incluye el atraso
+deliberado de los eventos fuera de orden y tardíos: no mide solo el
+pipeline.
+
+#### Servicios Compose del perfil `pipeline`
+
+Los servicios `ingest-consumer` y `mv-refresh` usan la imagen
+`data-engineering-capstone-pipeline:py3.13.7-r1`
+(`docker/pipeline/Dockerfile`).
+
+**Imagen.**
+
+- Base `python:3.13.7-slim` fijada por digest.
+- Dependencias de `requirements.txt` con versiones fijadas, solo
+  ruedas binarias.
+- El contexto se acota con la lista blanca
+  `docker/pipeline/Dockerfile.dockerignore`: solo el contrato, los
+  dos scripts y `requirements.txt`. No entran `.env`, `.venv`,
+  estados ni JAR.
+- Usuario sin privilegios (uid 10001).
+
+**Contenedores.**
+
+- Sistema de archivos de solo lectura, con `/tmp` en tmpfs.
+- `cap_drop: ALL` y `no-new-privileges`.
+- Sin puertos publicados; solo la red del proyecto.
+
+**Ciclo de vida.**
+
+- Healthcheck por latido.
+- `stop_grace_period` de 30 s.
+- `restart: on-failure:5`.
+
+Las credenciales llegan en tiempo de ejecución desde `.env`.
+
+**Prerrequisitos.**
+
+1. Laboratorio iniciado: LocalStack con el stream creado (Terraform
+   local) y PostgreSQL saludable con la migración 001 aplicada.
+2. Sesión del laboratorio inicializada.
+
+**Arranque.** El perfil impide que un `docker compose up` común los
+inicie. `--no-deps` evita tocar los servicios existentes. Antes
+conviene un `--dry-run`:
+
+```powershell
+. .\scripts\Initialize-CapstoneSession.ps1 -ProjectName <proyecto> -LocalStackPort <puerto> -PostgresHostPort <puerto> -FlinkUiPort <puerto>
+docker compose --profile pipeline build ingest-consumer
+docker compose --profile pipeline --dry-run up -d --no-deps ingest-consumer mv-refresh
+docker compose --profile pipeline up -d --no-deps ingest-consumer mv-refresh
+docker compose logs -f ingest-consumer mv-refresh
+docker compose --profile pipeline stop ingest-consumer mv-refresh   # SIGTERM, cierre ordenado
+```
+
+Desde el equipo local, sin Compose, se puede verificar la conexión
+sin leer registros:
+
+```powershell
+.\.venv\Scripts\python.exe -B ingest-consumer\consumer_kinesis_postgres.py --check
+```
+
+#### Pruebas y resultados (8 de diciembre de 2026)
+
+**Pruebas Python: 74 en total.**
+
+| Corrida | Aprobadas | Omitidas | Fallidas |
+|---|---|---|---|
+| Versión final del código, sin base efímera | 65 | 9 (integración: sin `CAPSTONE_TEST_PG_EPHEMERAL`) | 0 |
+| Versión anterior, con base efímera | 73 (incluidas las 9 de integración) | 0 | 0 |
+
+Las dos versiones difieren solo en la ruta de lectura de Kinesis:
+el manejo del límite de cupo por shard y su prueba unitaria. No hay
+cambios de SQL ni de persistencia. Por lo tanto, las 9 pruebas de
+integración no se ejecutaron sobre la versión final; su resultado
+9/9 corresponde a la versión anterior.
+
+| Suite | Resultado | Qué cubre |
+|---|---|---|
+| `tests/test_capstone_producer.py` | 28/28 | Cierre de ventanas: ambos shards, umbral del watermark verificado con un cálculo independiente, fases, huella reproducible, publicación parcial rechazada antes de la red |
+| `tests/test_event_contract.py` | 5/5 | Contrato común con la fixture compartida |
+| `tests/test_producer_flink.py` | 10/10 | Regresión del contrato histórico |
+| `tests/test_ingest_consumer.py`, unitarias | 22/22 | Bucle con Kinesis simulado: reutilización del iterador, resincronización desde el checkpoint tras un commit fallido, iterador vencido, backoff y agotamiento, límite de cupo por shard, error permanente, detención ordenada, instancia única, ausencia de payloads en logs, aislamiento de la configuración, servicio de refresco |
+| `tests/test_ingest_consumer.py`, integración | 9/9 | Lote atómico con duplicado y rechazados, rollback sin avance del checkpoint, relectura idempotente, checkpoint monótono por shard, evento no canónico que mantiene refrescable la vista, bucle contra la base, candado de instancia, refresco OK/FAILED/omitido y matriz de permisos positivos y negativos |
+
+**Base efímera.** Las 9 de integración corrieron contra un
+PostgreSQL 16 efímero:
+
+- contenedor `--rm` sobre tmpfs, en un puerto de loopback
+  aleatorio, fuera de cualquier proyecto Compose;
+- inicializado con los mismos scripts de init montados, que
+  ejercitaron también la ruta de instalación nueva;
+- contraseñas aleatorias solo de prueba;
+- un `stream_name` único por prueba, sin borrar ni truncar nada.
+
+Se omiten si no se declara `CAPSTONE_TEST_PG_EPHEMERAL=1` y se
+niegan a correr en los puertos 5432 a 5435. `mvn test` dio 17/17
+con la fixture compartida.
+
+**Activación en gen3.**
+
+1. Verificaciones previas: LocalStack y PostgreSQL saludables; job
+   `5c476467…` RUNNING con checkpoints completados y 0
+   excepciones; stream vacío en ambos shards (cuenta
+   `000000000000`).
+2. Migración 001 aplicada sola (SHA256 `e4b1637a…3fdd43`) y
+   reaplicada para comprobar idempotencia.
+3. Imagen construida; `--dry-run` y arranque con `--no-deps` de
+   los dos servicios.
+
+**Resultado.** Ambos contenedores quedaron saludables:
+
+- proyecto `data-engineering-capstone-gen3`, uid 10001, raíz de
+  solo lectura, sin puertos y 0 reinicios;
+- LocalStack, PostgreSQL y Flink conservaron su tiempo de actividad
+  (no se recrearon);
+- el consumidor creó iteradores `TRIM_HORIZON` en ambos shards y
+  sondea sin registros;
+- el refresco registra `OK` con `mv_refresh_app` (0 filas);
+- `docker compose stop` produjo SIGTERM, estadísticas finales y
+  salida 0 en los dos servicios.
+
+**Límite de cupo observado.** Con Flink, Firehose y el consumidor
+leyendo el mismo stream, LocalStack respondió
+`ProvisionedThroughputExceededException` al consumidor (25 veces en
+77 s). Desde entonces se trata por shard, como se describe arriba:
+después del ajuste hubo 41 limitaciones en 92 s, con 0 errores y 0
+reintentos. Flink siguió RUNNING, sin checkpoints fallidos ni
+excepciones.
+
+**Qué es real y qué es del emulador.** El límite no es un artefacto
+de LocalStack. En Kinesis Data Streams, los consumidores estándar
+(sin Enhanced Fan-Out) **comparten por shard** el cupo de lectura:
+5 llamadas GetRecords por segundo y 2 MB/s. Con tres lectores
+(Flink, Firehose y el consumidor), la limitación es esperable
+también en AWS. Lo que no se traslada son los valores cuantitativos
+observados (frecuencia, proporción y duración de las limitaciones):
+dependen de cómo el emulador aplica el cupo y de la cadencia de
+sondeo de cada lector. Estos resultados se conservan como insumo
+para el análisis del DAAT: lectura compartida frente a Enhanced
+Fan-Out (cupo dedicado por consumidor), más shards o menos lectores
+por shard, con sus costos. Enhanced Fan-Out no se implementa en esta
+etapa.
+
+**Limitaciones.**
+
+- No se publicaron eventos: la ingesta real, los rechazados con
+  datos, el refresco posterior a nuevas filas (F06-04) y la
+  conciliación se validan con el primer lote integrado.
+- El cupo compartido de GetRecords es una restricción real de
+  Kinesis; las cifras de limitación medidas en LocalStack no se
+  extrapolan a AWS (ver "Qué es real y qué es del emulador").
+- `MillisBehindLatest` y `ApproximateArrivalTimestamp` provienen
+  del emulador.
+- El consumidor no ordena shards padre e hijo tras un resharding,
+  que no se usa en el laboratorio.
+
 ### Estado vigente del Capstone
 
 La tabla de la sección "Estado de implementación" refleja el
@@ -766,6 +1116,10 @@ registro. El estado vigente es el siguiente:
 | Submit automatizado del job Flink | ✅ Submit real en gen3: job RUNNING, primer checkpoint completado en reposo e idempotencia comprobada; compilación integrada y recuperación desde checkpoint pendientes |
 | Productor consolidado | 🔄 Implementado y probado sin red (casos controlados, reproducible, aislamiento); publicación pendiente |
 | Procesamiento Flink (contrato, watermarks por shard, deduplicación, cuarentena) | 🔄 Compilado y probado (17/17); job en gen3 con imagen Flink propia (driver JDBC en `lib/`), checkpoints en reposo y regresión del classloader superada; validación con eventos pendiente |
+| Contrato común Flink/Python | ✅ Fixture compartida de 31 casos; resultados idénticos en JUnit y Python |
+| Cierre de ventanas del productor | 🔄 Implementado y probado sin red (fases, huella, ambos shards); publicación pendiente |
+| Consumidor continuo PostgreSQL | 🔄 Probado (unitarias e integración en PostgreSQL 16 efímero); activo en gen3, sondeando ambos shards sin eventos; ingesta real pendiente |
+| Refresco periódico de la vista | 🔄 Activo en gen3 con `mv_refresh_app`, bitácora `mv_refresh_log` (migración 001); refresco posterior a nuevas filas pendiente |
 
 ## Estado de implementación
 

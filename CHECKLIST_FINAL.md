@@ -5,8 +5,7 @@
 - Curso: Data Engineering
 - Rama: feature/capstone-realtime
 - Commit base: 9b1739c104b5c42a6b5a646e4ec95a749d0c5d3f
-- Último commit publicado: 18ab283 (fix(firehose): parameterize Bronze date prefixes by environment)
-- Último commit local (sin push): 65264ae (feat(capstone): automate Flink submission and validate checkpoints)
+- Últimos commits publicados: 1a31033 (feat(capstone): implement event-time processing and consolidated producer) y, el 09/12/2026, el commit del bloque 1.5.C (consumidor continuo, contrato común, refresco de la vista y cierre de ventanas); confirmar con `git log`
 - Entorno: LocalStack, Flink, PostgreSQL y DuckDB
 - Despliegue real en AWS: fuera del alcance
 
@@ -63,16 +62,16 @@ Evidencias: pendientes de auditoría final. Capturas de ejecución del Capstone 
 Demostrar que los eventos llegan con la misma semántica al Lakehouse Iceberg y a PostgreSQL.
 
 - [ ] [O] Productor de eventos sintéticos. — EN CURSO: `producer/producer_local_test.py` restringido a LocalStack; `producer/producer_flink.py` publica a un stream AWS fijo sin endpoint (no ejecutar). Productor oficial pendiente.
-- [ ] [R] Contrato de eventos compartido. — PENDIENTE: el consumidor importa `validate_event` desde `producer/producer_flink.py` mediante `sys.path`; no existe `common/`.
+- [ ] [R] Contrato de eventos compartido. — PENDIENTE: el consumidor importa `validate_event` desde `producer/producer_flink.py` mediante `sys.path`; no existe `common/`. Avance 1.5.C (08/12): IMPLEMENTADO y PROBADO. `common/event_contract.py` (mismas reglas y orden que `EventContract.java`) usado por el consumidor y el productor; el consumidor ya no depende del productor. Fixture compartida `tests/fixtures/contract_cases.jsonl` (31 casos con resultado esperado explícito) leída por JUnit (17/17) y por Python: resultados idénticos, sin cambios en la lógica Java.
 - [ ] [O] Procesamiento de ambos shards. — VALIDADO-HIST en el consumidor (Pre-entrega 06, evidencias 32–35); Flink y Firehose en el Capstone pendientes con el mismo lote.
 - [ ] [O] Persistencia en Iceberg. — VALIDADO-HIST (Pre-entregas 05/06); pendiente en el Capstone.
 - [ ] [O] Persistencia en PostgreSQL. — VALIDADO-HIST (Pre-entrega 06); pendiente en el Capstone.
-- [ ] [O] Vista materializada actualizada. — VALIDADO-HIST (Pre-entrega 06, evidencias 25–27); pendiente en el Capstone. F06-04: demostrar un refresco posterior a la llegada de nuevos registros.
+- [ ] [O] Vista materializada actualizada. — VALIDADO-HIST (Pre-entrega 06, evidencias 25–27); pendiente en el Capstone. F06-04: demostrar un refresco posterior a la llegada de nuevos registros. Avance 1.5.C (08/12): servicio `mv-refresh` activo en gen3 con `mv_refresh_app` y `REFRESH ... CONCURRENTLY` cada 30 s; bitácora `analytics.mv_refresh_log` con refrescos OK (0 filas, sin eventos). Refresco posterior a nuevas filas (F06-04) pendiente del primer lote.
 - [ ] [O] Consulta DuckDB sobre Iceberg con evidencia. — VALIDADO-HIST (evidencias 05/19, 06/19 y 06/30); scripts con endpoint `localhost:4566` fijo.
 - [ ] [O] Validación cruzada de métricas. — IMPLEMENTADO parcialmente (`sql/validation/consistency.sql`); generalización pendiente (1.6).
-- [ ] [O] Idempotencia del consumidor PostgreSQL. — VALIDADO-HIST (evidencias 06/24, 06/35 y 06/43); revalidación integral pendiente. `ON CONFLICT DO NOTHING` por sí solo no prueba la consistencia integral.
+- [ ] [O] Idempotencia del consumidor PostgreSQL. — VALIDADO-HIST (evidencias 06/24, 06/35 y 06/43); revalidación integral pendiente. `ON CONFLICT DO NOTHING` por sí solo no prueba la consistencia integral. Avance 1.5.C (08/12): consumidor continuo probado contra PostgreSQL 16 efímero: relectura idempotente, solapamiento con duplicado por `transaction_id`, checkpoint monótono por shard. Revalidación con eventos en gen3 pendiente.
 - [ ] [O] Idempotencia de la rama Iceberg (sink y recuperación) y coherencia analítica ante duplicados. — EN CURSO (1.6, COMPILADO sin commit): Flink propaga `transaction_id` y deduplica con estado administrado antes de las ventanas (`EventRouting.DeduplicateAndClassify`, TTL 24 h); probado con harness, sin ejecución en gen3. Idempotencia del sink Iceberg ante recuperación y coherencia con PostgreSQL pendientes de 1.7. Antes de 1.6: Flink no propagaba `transaction_id` ni deduplicaba; el modo EXACTLY_ONCE de checkpoints no cubre duplicados de origen.
-- [ ] [O] Gestión coherente de eventos inválidos (se implementa y prueba en 1.6; aceptación en 1.7). — PENDIENTE: la tabla `analytics.kinesis_rejected_events` y su GRANT existen en `sql/preentrega06.sql`, pero ningún componente inserta en ella; el consumidor lanza `ValueError` y aborta la corrida ante un evento inválido. F06-04: conectar efectivamente la tabla. Rama Flink (1.6, COMPILADO): parser tolerante con motivo explícito y cuarentena Iceberg `invalid_events`; rama PostgreSQL sin cambios.
+- [ ] [O] Gestión coherente de eventos inválidos (se implementa y prueba en 1.6; aceptación en 1.7). — PENDIENTE: la tabla `analytics.kinesis_rejected_events` y su GRANT existen en `sql/preentrega06.sql`, pero ningún componente inserta en ella; el consumidor lanza `ValueError` y aborta la corrida ante un evento inválido. F06-04: conectar efectivamente la tabla. Rama Flink (1.6, COMPILADO): parser tolerante con motivo explícito y cuarentena Iceberg `invalid_events`; rama PostgreSQL sin cambios. Avance 1.5.C (08/12): rama PostgreSQL IMPLEMENTADA y PROBADA en base efímera: los inválidos se insertan en `kinesis_rejected_events` con motivo del contrato común, bytes crudos y stream/shard/secuencia, en la misma transacción que los válidos y el checkpoint. Inserción con eventos reales pendiente del primer lote.
 
 Evidencias: pendientes de auditoría final.
 
@@ -100,8 +99,8 @@ Evidencias de salud y actualización del sistema.
 - [ ] [O] Flink Web UI sin excepciones, con captura de ejecución saludable y checkpoints. — PENDIENTE.
 - [ ] [O] Freshness de la capa analítica. — VALIDADO-HIST (evidencia 06/29); pendiente en el Capstone.
 - [ ] [O] Latencia end-to-end diferenciada del lag de ingesta. — PENDIENTE.
-- [ ] [R] Último refresco de la vista materializada. — PENDIENTE.
-- [ ] [R] Detección de retrasos del consumidor. — PENDIENTE (relacionado con F06-05: monitoreo de errores del consumidor continuo).
+- [ ] [R] Último refresco de la vista materializada. — PENDIENTE. Avance 1.5.C (08/12): IMPLEMENTADO y activo en gen3: `analytics.mv_refresh_log` (inicio, fin, filas, máximo `arrival_timestamp`, OK/FAILED; un fallo nunca queda como OK). Validación con datos pendiente.
+- [ ] [R] Detección de retrasos del consumidor. — PENDIENTE (relacionado con F06-05: monitoreo de errores del consumidor continuo). Avance 1.5.C (08/12): IMPLEMENTADO: estadísticas por shard cada 30 s (`MillisBehindLatest`, leídos, válidos, duplicados, inválidos, reintentos, errores, limitaciones de cupo, iteradores vencidos) y por lote (llegada y latencia de extremo a extremo). Medición con eventos pendiente.
 - [ ] [O] Análisis de saturación de shards, diferenciando mediciones locales de límites AWS. — PENDIENTE.
 
 Evidencias: pendientes de auditoría final.
@@ -112,11 +111,11 @@ Aplicación estricta de IAM y roles de base de datos.
 
 - [ ] [O] Políticas IAM de mínimo privilegio. — PENDIENTE. F06-01: reducir o justificar los permisos adicionales del consumidor.
 - [ ] [O] Auditoría de permisos comodín y eliminación de comodines sobre recursos de producción conforme a la consigna. — PENDIENTE. Recuento actual (08/12): 5 `Resource = "*"` (`environments/dev/athena_query_iam.tf:77`; `environments/dev/flink_management_iam.tf:34, 71, 116`; `modules/redshift/iam.tf:118`). Difiere de los seis registrados en 1.4; conciliar. F06-01: `kinesis:ListStreams` con `resources = ["*"]` (sid `KinesisListStreams`, `modules/redshift/iam.tf:118`): eliminar si no se usa; si es necesaria, justificar su alcance con la Service Authorization Reference.
-- [ ] [O] Roles PostgreSQL diferenciados. — VALIDADO-HIST (ocho roles; evidencias 06/06–06/10 y 06/41); revalidación integral pendiente. F06-06: matriz de permisos esperados por rol y verificación de privilegios efectivos con pruebas positivas y negativas. F06-02: comentar los bloques de privilegios del SQL.
+- [ ] [O] Roles PostgreSQL diferenciados. — VALIDADO-HIST (ocho roles; evidencias 06/06–06/10 y 06/41); revalidación integral pendiente. F06-06: matriz de permisos esperados por rol y verificación de privilegios efectivos con pruebas positivas y negativas. F06-02: comentar los bloques de privilegios del SQL. Avance 1.5.C (08/12): F06-06: matriz de permisos efectivos probada en PostgreSQL 16 efímero (positivas y negativas para `ingestion_app`, `mv_refresh_app` y `analytics_reader`; `tests/test_ingest_consumer.py`). F06-02: migración 001 comentada por bloques. Revalidación en el laboratorio integral pendiente.
 - [ ] [O] Credenciales mediante configuración externa. — IMPLEMENTADO (`.env` ignorado, `required_env` en Python, `requiredEnv` en Java, `:?` en Compose).
 - [ ] [O] Exclusión de secretos del repositorio. — EN CURSO: auditoría por nombre en 1.3; auditoría de contenido pendiente.
 - [ ] [O] Exclusión de estados Terraform sensibles. — IMPLEMENTADO: estados y planes privados fuera del repositorio; verificación final pendiente.
-- [ ] [O] Parametrización de endpoints. — EN CURSO: Terraform local usa `var.localstack_endpoint`; Java usa variable de entorno con guarda interna `http://localstack:4566`; consumidor y `producer_local_test.py` aceptan solo el puerto 4566 del host; `app/query_iceberg.py`, `app/query_integrated.py` y `tests/tools/producer_lakehouse_fixed_shard.py` fijan `localhost:4566`; `backend.local.hcl` versionado apunta a 4566 (el script de despliegue genera su propio archivo).
+- [ ] [O] Parametrización de endpoints. — EN CURSO: Terraform local usa `var.localstack_endpoint`; Java usa variable de entorno con guarda interna `http://localstack:4566`; consumidor y `producer_local_test.py` aceptan solo el puerto 4566 del host; `app/query_iceberg.py`, `app/query_integrated.py` y `tests/tools/producer_lakehouse_fixed_shard.py` fijan `localhost:4566`; `backend.local.hcl` versionado apunta a 4566 (el script de despliegue genera su propio archivo). Avance 1.5.C (08/12): consumidor y refresco parametrizados: loopback con puerto explícito o red Compose (`localstack:4566`, `postgres:5432`), sin mezclar topologías.
 - [ ] [O] Parametrización de nombres de recursos. — EN CURSO: Terraform y Flink parametrizados; `producer_flink.py` fija región y stream.
 - [ ] [O] Parametrización de identificadores de cuenta. — IMPLEMENTADO (backend dev con configuración parcial sin Account ID, 64d7ccb).
 
@@ -137,7 +136,7 @@ Evidencias: pendientes de auditoría final.
 - [ ] [O] Pipeline end-to-end demostrado. — PENDIENTE.
 - [ ] [O] Evidencias coherentes de una misma ejecución. — PENDIENTE.
 - [ ] [O] Consistencia entre Lakehouse y capa analítica. — PENDIENTE.
-- [ ] [O] Reproducción desde un entorno limpio. — EN CURSO: reconstrucción automatizada de infraestructura validada (L4569); clon limpio completo pendiente. Imagen Flink construible desde el repositorio (`docker/flink/Dockerfile`, driver JDBC descargado con checksum), sin dependencias copiadas al host (1.6.D).
+- [ ] [O] Reproducción desde un entorno limpio. — EN CURSO: reconstrucción automatizada de infraestructura validada (L4569); clon limpio completo pendiente. Imagen Flink construible desde el repositorio (`docker/flink/Dockerfile`, driver JDBC descargado con checksum), sin dependencias copiadas al host (1.6.D). Avance 1.5.C (08/12): imagen del pipeline construible desde el repositorio (`docker/pipeline/Dockerfile`, base por digest, contexto por lista blanca); migración 001 montada en el init para instalaciones nuevas (ruta comprobada en base efímera).
 
 ### CE03 - Calidad de IaC
 
@@ -153,7 +152,7 @@ Evidencias: pendientes de auditoría final.
 - [ ] [O] Análisis de backpressure. — PENDIENTE.
 - [ ] [O] Semántica exactly-once y sus límites. — PENDIENTE.
 - [ ] [O] Estrategia de recuperación del estado de Flink. — EN CURSO: configuración sin commit; sin prueba de recuperación real.
-- [ ] [O] Recuperación del consumidor PostgreSQL e idempotencia del sink. — VALIDADO-HIST (evidencias 06/23, 06/31 y 06/43); revalidación pendiente.
+- [ ] [O] Recuperación del consumidor PostgreSQL e idempotencia del sink. — VALIDADO-HIST (evidencias 06/23, 06/31 y 06/43); revalidación pendiente. Avance 1.5.C (08/12): probadas en base efímera la reversión sin avance del checkpoint y la resincronización desde el checkpoint persistido (commit fallido e iterador vencido); detención ordenada por SIGTERM comprobada en gen3 (salida 0). Recuperación con eventos pendiente (1.7).
 - [ ] [O] Análisis de saturación de shards. — PENDIENTE.
 - [ ] [O] Justificación del dimensionamiento. — PENDIENTE.
 - [ ] [O] Análisis de trade-offs y costos. — PENDIENTE.
@@ -287,8 +286,8 @@ Avance registrado: 1.5.3.B.0 (inspección de solo lectura) cerrado el 08/12/2026
 - [ ] [O] Fijar versiones de imágenes para la reproducción desde cero, incluyendo sustitución de latest de LocalStack por una versión compatible y probada. — EN CURSO: LocalStack fijado por digest y probado (203582d); Flink `1.20.5-scala_2.12-java11`; PostgreSQL `16-alpine` es un tag flotante de versión menor (evaluar fijarlo).
 - [ ] [O] Parametrización de LakehouseJob.java: endpoints, región, stream, buckets y conexiones PostgreSQL; sincronizar paralelismo con 1.4. — COMPILADO, sin commit: región, warehouse, catálogo, base, tabla, URL JDBC y paralelismo por entorno; credenciales del catálogo externas; ARN por `args[0]`. JAR `flink-app/target/lakehouse-local.jar`: 162383354 bytes, generado el 05/12 a las 20:44:33, después del último cambio de fuente (20:44:02). Ejecutado en gen3 el 08/12/2026 con la configuración por entorno (job RUNNING, ARN por argumento, catálogo JDBC alcanzable al iniciar); sin eventos procesados todavía.
 - [ ] [O] Actualización de .env.example sin secretos. — EN CURSO, sin commit: seis claves `FLINK_*` agregadas. El `.env` local aún no las contiene (Compose aplica valores por defecto).
-- [ ] [O] Consumidor continuo y mecanismo reproducible de refresco de la vista materializada. — PENDIENTE: el consumidor ejecuta una sola pasada con un `GetRecords` de hasta 100 registros por shard. Refresco periódico implementado en `scripts/refresh_materialized_view.py` (VALIDADO-HIST, evidencia 06/27). F06-05: servicio continuo con reintentos, backoff, recuperación y monitoreo de errores. F06-04: refresco demostrado después de nuevos registros.
-- [ ] [R] Automatización del refresco de la vista materializada. — IMPLEMENTADO como script en bucle; no integrado como servicio.
+- [ ] [O] Consumidor continuo y mecanismo reproducible de refresco de la vista materializada. — PENDIENTE: el consumidor ejecuta una sola pasada con un `GetRecords` de hasta 100 registros por shard. Refresco periódico implementado en `scripts/refresh_materialized_view.py` (VALIDADO-HIST, evidencia 06/27). F06-05: servicio continuo con reintentos, backoff, recuperación y monitoreo de errores. F06-04: refresco demostrado después de nuevos registros. Avance 1.5.C (08/12): F06-05 IMPLEMENTADO y ACTIVO en gen3: bucle único sobre ambos shards con `NextShardIterator`, AFTER_SEQUENCE_NUMBER/TRIM_HORIZON, reintentos acotados con backoff y jitter, errores permanentes con salida 78, cierre ordenado, instancia única; servicios Compose `ingest-consumer` y `mv-refresh` (perfil `pipeline`) saludables, 0 reinicios. F06-04 (refresco tras nuevos registros) pendiente del primer lote.
+- [ ] [R] Automatización del refresco de la vista materializada. — IMPLEMENTADO como script en bucle; no integrado como servicio. Avance 1.5.C (08/12): integrado como servicio Compose `mv-refresh` (perfil `pipeline`), activo en gen3.
 - [ ] [O] Configuración persistente de checkpoints de Flink y mecanismo de recuperación del estado (ubicación, estrategia de reinicio y restauración al recrear el job). — EN CURSO, sin commit: volumen `flink_checkpoints`, servicio `checkpoint-init`, almacenamiento filesystem, retención al cancelar y reinicio fixed-delay (3 intentos, 10 s). Volumen escribible desde JobManager y TaskManager en L4568 y en gen3 (08/12/2026: `flink:flink 770`, vacío; configuración efectiva verificada por REST: filesystem, `file:///opt/flink/checkpoints`, RETAIN_ON_CANCELLATION, fixed-delay 3 × 10 s). Opción `-RestoreFromCheckpoint` implementada en el script de submit (1.5.3.B.1: ruta validada, `no_claim`, sin `allowNonRestoredState`), sin ejecución funcional. Primer checkpoint del job final COMPLETADO en gen3 (1.5.3.B.3: chk-1, 112 ms, 5572 bytes, `file:/opt/flink/checkpoints/362d87f83680ff11fb4b86498d57243d/chk-1`, `_metadata` visible desde JobManager y TaskManager), en reposo y sin eventos. Restauración desde checkpoint y recuperación real pendientes (1.7). Actualización 1.6.D: la estrategia de reinicio pasó a `exponential-delay` (backoff 5 s → 60 s, multiplicador 2.0, jitter 0.1; hasta 5 reintentos consecutivos antes de FAILED; backoff y contador vuelven a su valor inicial tras 5 min sin fallas), definida solo en el JobManager y verificada por REST; el job no la sobrescribe por código.
 - [ ] [O] Comunicaciones internas entre servicios, dependencias y controles de disponibilidad. — EN CURSO: healthchecks y `depends_on` en Compose. gen3 (08/12/2026): LocalStack, PostgreSQL, JobManager y TaskManager saludables con la configuración vigente; `checkpoint-init` terminó con código 0; TaskManager registrado (2 slots); variables de endpoint y región coherentes en JobManager y TaskManager (verificado sin exponer secretos). Comunicación Flink → Kinesis/S3/PostgreSQL pendiente de la ejecución del job.
 - [ ] [O] Mecanismo reproducible de compilación y submit del job de Flink mediante script documentado o servicio de submit, después de docker compose up y de la infraestructura lista; no depender exclusivamente de copia y ejecución manual del JAR. — Submit VALIDADO-CAPSTONE en gen3 (1.5.3.B.3, sin commit); compilación integrada (`-Build`) no ejercida y compilación desde clon limpio pendiente (1.7). `scripts/Submit-CapstoneFlinkJob.ps1`, modos Plan (simulación de solo lectura, predeterminada) y Submit (registro de intención persistido, copia temporal verificada por SHA256 y `flink run -d`). Validación: parser PowerShell 5.1 y pruebas versionadas en `tests/submit/`: 20 negativas, 5 de exclusión mutua y 35 de intenciones y submits ambiguos (sección 7). Submit real en gen3 (08/12/2026): intención persistida antes de la copia, JobID `362d87f83680ff11fb4b86498d57243d`, RUNNING con todos los vértices, único job activo, registro final asociado a la intención. El JAR de 162383354 bytes se envió con la configuración REST por defecto sin error de tamaño. Modo Plan contra gen3: 13 controles en B.2 y 14 en B.3 (incluye copias temporales), sin bloqueos y sin escrituras. El riesgo de interrupción abrupta registrado en B.2 quedó mitigado por el registro de intención (limitaciones de durabilidad en la sección 7). Actualización 1.6.D: única adaptación del script, la imagen esperada pasa a `data-engineering-capstone-flink:1.20.5-pg42.7.8`; sin otros cambios en los controles.
@@ -296,7 +295,7 @@ Avance registrado: 1.5.3.B.0 (inspección de solo lectura) cerrado el 08/12/2026
 
 #### Contrato de eventos
 
-- [ ] [R] Centralización de esquema y validación en common/event_schema.py; evitar dependencia del consumidor respecto del productor. — PENDIENTE (dependencia vía `sys.path` vigente). El productor consolidado reutiliza `validate_event` y agrega el control de UUID de `transaction_id` (`is_contract_event`), que `validate_event` no verifica y el consumidor exige al persistir; candidato a centralizar.
+- [ ] [R] Centralización de esquema y validación en common/event_schema.py; evitar dependencia del consumidor respecto del productor. — PENDIENTE (dependencia vía `sys.path` vigente). El productor consolidado reutiliza `validate_event` y agrega el control de UUID de `transaction_id` (`is_contract_event`), que `validate_event` no verifica y el consumidor exige al persistir; candidato a centralizar. Avance 1.5.C (08/12): IMPLEMENTADO como `common/event_contract.py` (ver CA02, contrato compartido).
 - [ ] [O] Alineación del contrato Python con el esquema y semántica Java. — PENDIENTE. Revisión del 08/12/2026: el formato de `timestamp` generado (ISO 8601 con milisegundos y `+00:00`) es compatible con `OffsetDateTime.parse` y con `datetime.fromisoformat`; `ParseEvent` de Flink no valida el contrato (ver Gestión de eventos inválidos en 1.6). Avance 1.6 (COMPILADO): `EventContract.java` replica `validate_event` + UUID (6 campos exactos, tipos y montos, ARS, offset UTC); prueba Java con una muestra del productor (46 registros) que clasifica igual que `is_contract_event`. Divergencias residuales posibles en variantes ISO poco habituales.
 - [ ] [D] Evaluación de imports, PYTHONPATH y empaquetado Python. — PENDIENTE.
 - [ ] [R] Ampliación de pruebas unitarias del contrato. — EN CURSO: Java `EventContractTest` 7/7 (1.6); Python `tests/test_producer_flink.py` 10/10 sin cambios.
@@ -314,7 +313,7 @@ Avance registrado: 1.5.3.B.0 (inspección de solo lectura) cerrado el 08/12/2026
 
 - [ ] [O] Parametrización de app/query_iceberg.py y app/query_integrated.py. — PENDIENTE: endpoint S3 `localhost:4566` fijo en ambos; credenciales PostgreSQL externas en `query_integrated.py`.
 - [ ] [O] Parametrización del productor de prueba de shard fijo si se utiliza para la auditoría. — PENDIENTE (`endpoint_url` fijo). Alternativa disponible: `capstone_producer.py --partition-key fixed`; si se adopta, la herramienta anterior no se usa en la auditoría.
-- [ ] [O] Revisión de credenciales y endpoints locales. — PENDIENTE: las guardas de 4566 del consumidor y del productor de prueba impiden usar gen3 (4570) sin adaptación. Productor consolidado parametrizado por laboratorio y puerto (admite gen3 4570); consumidor pendiente.
+- [ ] [O] Revisión de credenciales y endpoints locales. — PENDIENTE: las guardas de 4566 del consumidor y del productor de prueba impiden usar gen3 (4570) sin adaptación. Productor consolidado parametrizado por laboratorio y puerto (admite gen3 4570); consumidor pendiente. Avance 1.5.C (08/12): guardas del consumidor actualizadas (admite gen3); `producer_local_test.py` sin cambios (histórico).
 - [ ] [R] Eliminación de dependencias innecesarias entre módulos. — PENDIENTE.
 
 Criterios asociados: CA01, CA02, CA04, CA05, CE02.
@@ -337,12 +336,12 @@ Criterios asociados: CA01, CA02, CA04, CA05, CE02.
 - [ ] [R] Side output y persistencia Iceberg de late_events; definición SQL y esquema AWS correspondiente si se adopta esta solución. — COMPILADO (1.6): tabla Iceberg `late_events` (y `invalid_events` con el mismo esquema), partición `day(processed_at)`. Definición SQL y esquema AWS pendientes.
 - [ ] [O] Equivalencia del esquema Java, SQL y AWS de las tablas entregadas. — PENDIENTE.
 - [ ] [R] Validación ejecutable del DDL SQL alternativo de Iceberg; no agregar Spark como servicio obligatorio solo para esta prueba. — PENDIENTE.
-- [ ] [O] Gestión de eventos inválidos: definir contrato, rechazo y tratamiento equivalente entre ramas; probar aquí y verificar en 1.7 para CA02. — PENDIENTE: tabla de rechazados definida y sin uso (ver CA02); Flink solo filtra `eventType` nulo. F06-04. Revisión del 08/12/2026: en `ParseEvent`, un JSON mal formado o sin `timestamp` lanza una excepción en el operador (con 3 reinicios configurados, el job terminaría en FAILED), y el consumidor aborta ante un inválido. Por eso el productor exige `--allow-invalid` para publicarlos. Avance 1.6 (COMPILADO): la rama Flink ya no falla ante inválidos (parser tolerante, motivo explícito, cuarentena `invalid_events`, métrica `invalidEvents`); el consumidor PostgreSQL sigue pendiente.
+- [ ] [O] Gestión de eventos inválidos: definir contrato, rechazo y tratamiento equivalente entre ramas; probar aquí y verificar en 1.7 para CA02. — PENDIENTE: tabla de rechazados definida y sin uso (ver CA02); Flink solo filtra `eventType` nulo. F06-04. Revisión del 08/12/2026: en `ParseEvent`, un JSON mal formado o sin `timestamp` lanza una excepción en el operador (con 3 reinicios configurados, el job terminaría en FAILED), y el consumidor aborta ante un inválido. Por eso el productor exige `--allow-invalid` para publicarlos. Avance 1.6 (COMPILADO): la rama Flink ya no falla ante inválidos (parser tolerante, motivo explícito, cuarentena `invalid_events`, métrica `invalidEvents`); el consumidor PostgreSQL sigue pendiente. Avance 1.5.C (08/12): consumidor PostgreSQL implementado con el mismo contrato que Flink y rechazados persistidos (ver CA02).
 
 #### Consistencia analítica
 
 - [ ] [O] Generalización de consistency.sql a un conjunto de ventanas esperadas y cerradas; detectar ventanas faltantes sin filtrar solo las existentes en Iceberg. — PENDIENTE. F06-02: comentar CTE, ventanas temporales UTC y tolerancias de comparación (hoy `consistency.sql` e `iceberg_metrics.sql` no tienen comentarios).
-- [ ] [O] Confirmación de avance de Watermarks, cierre de ventanas, checkpoints, commits Iceberg y actualización de vista materializada antes de comparar. — PENDIENTE.
+- [ ] [O] Confirmación de avance de Watermarks, cierre de ventanas, checkpoints, commits Iceberg y actualización de vista materializada antes de comparar. — PENDIENTE. Avance 1.5.C (08/12): productor con `--close-window`: eventos de avance en ambos shards y publicación por fases con huella (`main` → `advance` → verificación del watermark → `late_invalid`); probado sin red. Confirmación en Flink pendiente del primer lote.
 - [ ] [O] Conciliación de cantidades, importes y promedios, con alcance temporal común y tratamiento explícito de tardíos; ponderar correctamente los promedios si se agregan ventanas y evitar doble conteo. — PENDIENTE.
 - [ ] [O] Detección de diferencias entre ramas y validación cruzada mediante DuckDB. — PENDIENTE. Insumo para F06-07 (caso MISMATCH y grupo ausente).
 
@@ -351,7 +350,7 @@ Criterios asociados: CA01, CA02, CA04, CA05, CE02.
 - [ ] [O] Medición del lag de ingesta (Kinesis a inserción analítica). — VALIDADO-HIST; pendiente en el Capstone.
 - [ ] [O] Medición de latencia end-to-end, diferenciada del lag de ingesta. — PENDIENTE.
 - [ ] [O] Consulta de Freshness. — VALIDADO-HIST; pendiente en el Capstone.
-- [ ] [R] Registro del último refresco de la vista materializada y detección de retrasos del consumidor. — PENDIENTE.
+- [ ] [R] Registro del último refresco de la vista materializada y detección de retrasos del consumidor. — PENDIENTE. Avance 1.5.C (08/12): IMPLEMENTADOS (ver CA04); medición con eventos pendiente.
 - [ ] [O] Medición de distribución por shard para el análisis de hot shards. — PENDIENTE.
 
 #### Fortalecimiento de pruebas
@@ -374,7 +373,7 @@ Criterios asociados: CA02, CA03, CA04, CE02, CE04.
 - [ ] [O] Demostrar recuperación real de estado de Flink desde checkpoints persistentes, con estrategia de reinicio y verificación de continuidad sin duplicaciones; no sustituir esta prueba por la recuperación PostgreSQL. — PENDIENTE.
 - [ ] [O] Validación de recuperación PostgreSQL. — PENDIENTE.
 - [ ] [O] Validación de eventos duplicados, inválidos, fuera de orden y demasiado tardíos. — PENDIENTE.
-- [ ] [O] Validación de consistencia analítica y mínimo privilegio PostgreSQL. — PENDIENTE. F06-06: pruebas positivas y negativas de privilegios efectivos por rol.
+- [ ] [O] Validación de consistencia analítica y mínimo privilegio PostgreSQL. — PENDIENTE. F06-06: pruebas positivas y negativas de privilegios efectivos por rol. Avance 1.5.C (08/12): matriz de privilegios probada en base efímera (ver CA05).
 - [ ] [O] Medición de lag y Freshness. — PENDIENTE.
 - [ ] [O] Captura Flink Web UI: job saludable, sin excepciones, y checkpoints exitosos visibles (una o varias capturas si es necesario). — PENDIENTE.
 - [ ] [O] Captura PostgreSQL: registros con arrival_timestamp actualizado y lag de ingesta verificable. — PENDIENTE.
@@ -404,7 +403,7 @@ Criterios asociados: CA01 a CA05, CE01 a CE04.
 - [ ] [O] Análisis de backpressure y recuperación ante fallos, incluyendo estrategia de reinicio y restauración de Flink. — PENDIENTE.
 - [ ] [O] Análisis de hot shards y distinción entre concentración local y saturación real de AWS. — PENDIENTE.
 - [ ] [O] Análisis de trade-offs y costos. — PENDIENTE.
-- [ ] [O] Analizar lectura compartida por shard de Kinesis y verificar cuotas oficiales vigentes (caudal y llamadas GetRecords), modalidades reales de lectura de Flink, consumidor PostgreSQL y Firehose; comparar consumo estándar y Enhanced Fan-Out, capacidad dedicada y costos según modo de capacidad y tarifas AWS. Relacionar concurrencia, hot shards, lag y backpressure; distinguir concentración de eventos de saturación real. No extrapolar mediciones de LocalStack a AWS. — PENDIENTE.
+- [ ] [O] Analizar lectura compartida por shard de Kinesis y verificar cuotas oficiales vigentes (caudal y llamadas GetRecords), modalidades reales de lectura de Flink, consumidor PostgreSQL y Firehose; comparar consumo estándar y Enhanced Fan-Out, capacidad dedicada y costos según modo de capacidad y tarifas AWS. Relacionar concurrencia, hot shards, lag y backpressure; distinguir concentración de eventos de saturación real. No extrapolar mediciones de LocalStack a AWS. — PENDIENTE. Avance 1.5.C (08/12): dato local: con Flink, Firehose y el consumidor leyendo el mismo stream, LocalStack devolvió `ProvisionedThroughputExceededException` al consumidor (25 en 77 s; luego 41 en 92 s tratados por shard sin errores); Flink sin checkpoints fallidos ni excepciones. Insumo del análisis: el cupo compartido (5 GetRecords/s y 2 MB/s por shard para consumidores estándar) también rige en AWS; las cifras de LocalStack no se extrapolan.
 - [ ] [O] Justificación de mínimo privilegio y resultado de auditoría de comodines; no presentar excepciones como cumplimiento automático. — PENDIENTE. F06-01 y F06-06 (matriz de permisos por rol).
 - [ ] [O] Documentación del ciclo de vida Terraform. — PENDIENTE.
 - [ ] [O] Plan de migración de endpoints y credenciales, catálogo JDBC a Glue, Flink local a Managed Service for Apache Flink y consumidor/PostgreSQL a Redshift Serverless con Streaming Ingestion. — PENDIENTE. F06-03: comparar `REFRESH MATERIALIZED VIEW CONCURRENTLY` de PostgreSQL con el refresco automático o incremental de Redshift, incluidas sus restricciones.
@@ -679,18 +678,72 @@ Las demás mejoras del checklist (deduplicación, late events, parametrización 
 - **Evidencia:** `evidence-1.6\` (`pre-recreate-*`, `job1-fixed-*`, `job2-regression-*`).
 - **Alcance:** valida el arranque, el classloading y el checkpointing en reposo. El procesamiento con eventos, la deduplicación, los tardíos y la consistencia siguen pendientes.
 
+### Bloque 1.5.C — consumidor continuo, contrato común, refresco y cierre de ventanas (08/12/2026; consolidado en commit el 09/12/2026)
+
+- **Contrato común:**
+  - `common/event_contract.py`, equivalente a `EventContract.java`.
+  - Fixture `tests/fixtures/contract_cases.jsonl`: 31 casos, 8 válidos y los 7 tipos inválidos del productor, con resultado esperado explícito. La leen JUnit (`testResources`) y Python.
+  - `mvn test` 17/17. Se retiró `flink-app/src/test/resources/producer-batch.jsonl`, reemplazado por la fixture.
+- **Productor (`--close-window`):**
+  - Eventos de avance en ambos shards, con `event_time ≥ fin de la última ventana objetivo + watermark + margen`, identificados por UUID.
+  - Fases `main`, `advance` y `late_invalid`, publicables por separado con `--phase` y `--expect-fingerprint`; la huella SHA256 es reproducible.
+  - El avance cuenta como publicado y llega a Bronze, pero queda fuera de `target_windows`.
+  - Pruebas: 28/28.
+- **Consumidor continuo:** `ingest-consumer/consumer_kinesis_postgres.py`, con los nombres públicos de la PE06 conservados.
+  - Una transacción por GetRecords: válidos + rechazados + checkpoint.
+  - Rollback o commit incierto: se resincroniza desde el checkpoint persistido.
+  - `ON CONFLICT` por secuencia y `transaction_id`.
+  - Reintentos acotados con backoff y jitter. Salidas con código 75 (transitorios agotados) y 78 (error permanente).
+  - Límite de cupo tratado por shard.
+  - Instancia única; cierre ordenado con SIGTERM o Ctrl+C.
+  - Logs JSON sin payloads.
+- **Refresco:** `scripts/refresh_materialized_view.py`, con `mv_refresh_app`.
+  - REFRESH CONCURRENTLY y registro OK en la misma transacción; FAILED aparte.
+  - Candado consultivo contra refrescos simultáneos.
+  - Intervalo de 30 s por defecto.
+  - Se comprobó en PostgreSQL 16 que el REFRESH CONCURRENTLY funciona dentro de una transacción y que la columna identidad no requiere permisos sobre la secuencia.
+- **Migración `sql/migrations/001_capstone_pipeline.sql`** (SHA256 `e4b1637ac5aa13b02201454c93be6a30ceb5aeaf3767856370599918123fdd43`):
+  - Precondiciones: vista, índice único válido, propietario y roles.
+  - `mv_refresh_log` con restricciones; INSERT para `mv_refresh_owner` y SELECT para `analytics_reader`; comentarios F06-02.
+  - Montada como `02_capstone_pipeline.sql` en el init.
+  - En gen3 se aplicó solo la migración, tras verificar el proyecto y la ausencia de la tabla, y se reaplicó para comprobar la idempotencia. 0 filas de ingesta antes y después.
+- **Compose, perfil `pipeline`:** servicios `ingest-consumer` y `mv-refresh`.
+  - Imagen `data-engineering-capstone-pipeline:py3.13.7-r1`, con base `python:3.13.7-slim@sha256:5f55cdf0…ef689`, contexto por lista blanca (`docker/pipeline/Dockerfile.dockerignore`) y uid 10001.
+  - Contenedores con raíz de solo lectura, tmpfs en `/tmp`, `cap_drop: ALL` y `no-new-privileges`; sin puertos.
+  - Healthcheck por latido; `stop_grace_period` de 30 s; `restart: on-failure:5`.
+  - Endpoints internos `localstack:4566` y `postgres:5432`.
+  - `docker compose config` válido; sin el perfil, los servicios no aparecen.
+  - Imagen inspeccionada: solo los 3 archivos de la lista blanca, sin `.env`, `.venv`, estados ni JAR. Las guardas rechazan un endpoint AWS real y un usuario administrador (salida 78).
+- **Pruebas:** `tests/test_ingest_consumer.py`, 22 unitarias y 9 de integración.
+  - Las de integración corrieron en un PostgreSQL 16 efímero: contenedor `--rm` sobre tmpfs, en un puerto de loopback aleatorio, fuera de Compose, inicializado con los scripts de init y la migración (ruta de instalación nueva), contraseñas aleatorias solo de prueba y un `stream_name` único por prueba, sin borrar nada.
+  - Cubren lote atómico, rollback, relectura idempotente, checkpoint monótono, payload no canónico con la vista refrescable, bucle contra la base, candado de instancia, refresco OK/FAILED/omitido y matriz de privilegios.
+  - Corridas: versión anterior con base efímera, 73 aprobadas (incluidas las 9 de integración). Versión final (agrega solo el manejo del límite de cupo en la lectura de Kinesis), 65 aprobadas, 9 omitidas (integración sin base efímera) y 0 fallidas. Las 9 de integración no se ejecutaron sobre la versión final. No se repitieron las pruebas de submit.
+- **Activación en gen3:**
+  - Verificaciones previas: LocalStack y PostgreSQL saludables; job `5c476467…` RUNNING con 35 checkpoints completados, 0 fallidos y 0 excepciones; ambos shards con 0 registros; cuenta STS `000000000000`.
+  - `--dry-run` y luego `up -d --no-deps --no-build --pull never` de los dos servicios: proyecto `data-engineering-capstone-gen3`, red del proyecto, 0 reinicios. LocalStack, PostgreSQL y Flink no se recrearon.
+  - El consumidor creó iteradores TRIM_HORIZON en ambos shards y sondea.
+  - Se observó el límite de cupo compartido (25 en 77 s). Se corrigió con backoff por shard; tras recrear solo los dos servicios: 41 limitaciones en 92 s, 0 errores, 0 reintentos. El límite es real en Kinesis: los consumidores estándar comparten por shard 5 GetRecords/s y 2 MB/s. Las cifras del emulador no se extrapolan a AWS. Insumo del DAAT; Enhanced Fan-Out no se implementa en esta etapa.
+  - El refresco registró 9 OK con `mv_refresh_app` (0 filas).
+  - `docker compose stop` produjo SIGTERM, estadísticas finales y salida 0 en ambos servicios.
+  - Flink al cierre: RUNNING, 39 checkpoints completados, 0 fallidos y 0 excepciones.
+- **Estado:**
+  - No se publicaron eventos; `kinesis_events`, `kinesis_rejected_events` y `kinesis_checkpoints` en 0.
+  - Sin cambios en Terraform ni en el job Flink. Ningún ítem pasó a `[x]`: falta la validación con eventos.
+  - Riesgo: los cambios en `flink-app/src/test` y `pom.xml` hacen que el control de frescura del script de submit exija `mvn package` antes del próximo Plan o Submit; el código principal del job no cambió.
+
 ### Requisitos registrados para la integración (1.6/1.7)
 
 - Enviar eventos válidos de avance temporal en ambos shards activos para cerrar las ventanas que se van a conciliar.
 - Verificar el watermark del operador antes de enviar los casos intencionalmente tardíos.
 - Excluir de las comparaciones la ventana final, que sigue abierta.
 - Consumidor continuo (F06-04/F06-05): incluir el refresco periódico de `mv_transactions` con el rol de refresco correspondiente y demostrar un refresco posterior a la llegada de nuevos registros.
+- Estado 1.5.C: avance temporal, fases y exclusión de la ventana de avance implementados en el productor; consumidor y refresco activos en gen3. La verificación del watermark y el refresco posterior a nuevas filas quedan para el primer lote.
 
 ### Inconsistencias registradas
 
 1. Recuento de `Resource = "*"`: 5 actuales frente a los seis registrados en 1.4.
 2. Tamaño del JAR: 1.3 registró 162382933 bytes; el build vigente pesa 162383354 bytes.
 3. El `.env` local no contiene las seis claves `FLINK_*` de `.env.example`.
-4. Las guardas de endpoint del consumidor y de `producer_local_test.py` exigen el puerto 4566; los laboratorios del Capstone usan 4568, 4569 y 4570.
+4. Las guardas de endpoint del consumidor y de `producer_local_test.py` exigen el puerto 4566; los laboratorios del Capstone usan 4568, 4569 y 4570. Resuelto para el consumidor en 1.5.C; `producer_local_test.py` se conserva como histórico.
 5. `backend.local.hcl` versionado apunta a 4566; los despliegues del Capstone generan su propia configuración de backend.
 6. La corrección del prefijo Firehose (18ab283) se aplicó en L4569, pero no en L4568.

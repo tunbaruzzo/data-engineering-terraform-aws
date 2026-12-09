@@ -163,6 +163,21 @@
 
         <finalName>lakehouse-local</finalName>
 
+        <!-- Recursos de prueba: los propios del modulo y el fixture de contrato
+             compartido con las pruebas Python (tests/fixtures). Solo pruebas:
+             no se empaquetan en el JAR del job. -->
+        <testResources>
+            <testResource>
+                <directory>src/test/resources</directory>
+            </testResource>
+            <testResource>
+                <directory>${project.basedir}/../tests/fixtures</directory>
+                <includes>
+                    <include>contract_cases.jsonl</include>
+                </includes>
+            </testResource>
+        </testResources>
+
         <plugins>
 
             <!-- Compilacion compatible con Java 11 -->

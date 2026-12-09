@@ -65,6 +65,9 @@ services:
       # No reutilizar un catalogo JDBC ni checkpoints de otro laboratorio.
       - postgres_data:/var/lib/postgresql/data
       - ./sql/preentrega06.sql:/docker-entrypoint-initdb.d/01_preentrega06.sql:ro
+      # Capstone: migracion incremental (bitacora de refrescos y permisos).
+      # En bases existentes se aplica aparte: el init solo corre con volumen vacio.
+      - ./sql/migrations/001_capstone_pipeline.sql:/docker-entrypoint-initdb.d/02_capstone_pipeline.sql:ro
       - ./sql/postgres/99_set_passwords.sh:/docker-entrypoint-initdb.d/99_set_passwords.sh:ro
 
     healthcheck:
@@ -210,6 +213,104 @@ services:
 
     depends_on:
       - jobmanager
+
+  # ==========================================================
+  # PIPELINE PYTHON (perfil "pipeline"; no arranca con un "up" comun)
+  # ==========================================================
+  # Uso: docker compose --profile pipeline up -d --no-deps ingest-consumer mv-refresh
+  # Requiere LocalStack con el stream creado, PostgreSQL inicializado (incluida
+  # sql/migrations/001_capstone_pipeline.sql) y las variables de .env.
+  # Endpoints internos de la red Compose del proyecto; credenciales ficticias
+  # para Kinesis. Los scripts rechazan cualquier otro destino.
+
+  ingest-consumer:
+    profiles: ["pipeline"]
+    image: data-engineering-capstone-pipeline:py3.13.7-r1
+    build:
+      context: .
+      dockerfile: docker/pipeline/Dockerfile
+    command: ["python", "ingest-consumer/consumer_kinesis_postgres.py"]
+
+    environment:
+      KINESIS_ENDPOINT_URL: http://localstack:4566
+      KINESIS_STREAM_NAME: ${KINESIS_STREAM_NAME:-data-engineering-local-stream}
+      KINESIS_REGION: ${KINESIS_REGION:-us-east-1}
+      INGESTION_DB_HOST: postgres
+      INGESTION_DB_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
+      INGESTION_DB_USER: ingestion_app
+      INGESTION_DB_PASSWORD: ${INGESTION_DB_PASSWORD:?Password ingesta requerido}
+      # GetRecords: 5 llamadas/s por shard; el consumidor exige >= 0.2 s.
+      CONSUMER_POLL_INTERVAL_SECONDS: ${CONSUMER_POLL_INTERVAL_SECONDS:-1}
+      CONSUMER_GET_RECORDS_LIMIT: ${CONSUMER_GET_RECORDS_LIMIT:-1000}
+      CONSUMER_MAX_RETRIES: ${CONSUMER_MAX_RETRIES:-8}
+      CONSUMER_STATS_INTERVAL_SECONDS: ${CONSUMER_STATS_INTERVAL_SECONDS:-30}
+      CONSUMER_HEARTBEAT_FILE: /tmp/ingest-consumer.heartbeat
+
+    healthcheck:
+      # Latido escrito al terminar cada vuelta completa sobre los shards.
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time() - os.path.getmtime('/tmp/ingest-consumer.heartbeat') < 60 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+    # SIGTERM: termina la transaccion en curso y sale con codigo 0.
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    # Reintentos acotados: 75 = transitorios agotados, 78 = error permanente.
+    restart: on-failure:5
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+    depends_on:
+      localstack:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  mv-refresh:
+    profiles: ["pipeline"]
+    image: data-engineering-capstone-pipeline:py3.13.7-r1
+    build:
+      context: .
+      dockerfile: docker/pipeline/Dockerfile
+    command: ["python", "scripts/refresh_materialized_view.py", "--loop"]
+
+    environment:
+      MV_REFRESH_DB_HOST: postgres
+      MV_REFRESH_DB_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
+      MV_REFRESH_DB_USER: mv_refresh_app
+      MV_REFRESH_DB_PASSWORD: ${MV_REFRESH_DB_PASSWORD:?Password refresh requerido}
+      MV_REFRESH_INTERVAL_SECONDS: ${PIPELINE_MV_REFRESH_INTERVAL_SECONDS:-30}
+      MV_REFRESH_HEARTBEAT_FILE: /tmp/mv-refresh.heartbeat
+
+    healthcheck:
+      # Latido tras cada refresco OK u omitido; tolera hasta 4 intervalos de 30 s.
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time() - os.path.getmtime('/tmp/mv-refresh.heartbeat') < 120 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: on-failure:5
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 # ============================================================
 # VOLUMENES AISLADOS POR PROYECTO COMPOSE

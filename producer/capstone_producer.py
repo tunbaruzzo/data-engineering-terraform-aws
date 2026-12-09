@@ -16,9 +16,19 @@
 # credenciales ficticias explicitas, sin perfiles ni archivos AWS del
 # usuario, sin metadata EC2 y cuenta STS 000000000000.
 #
-# El contrato de eventos se valida con producer_flink.validate_event, el
-# mismo que usa el consumidor PostgreSQL, mas el formato UUID de
-# transaction_id que el consumidor exige al persistir.
+# El contrato de eventos se valida con common/event_contract.py, el mismo que
+# usa el consumidor PostgreSQL y equivalente a EventContract.java (Flink).
+#
+# Cierre de ventanas (--close-window): agrega eventos validos de avance
+# temporal (caso "advance"), posteriores al final de la ultima ventana
+# objetivo mas el watermark y el margen, con partition keys elegidas para
+# caer en ambas mitades del espacio de hash (ambos shards). Cada registro
+# lleva su fase de publicacion:
+#   main          validos, duplicados y fuera de orden
+#   advance       eventos de avance temporal (cierran las ventanas objetivo)
+#   late_invalid  tardios e invalidos (se envian despues de verificar el watermark)
+# Los eventos de avance cuentan como publicados (Kinesis, Bronze, PostgreSQL)
+# pero quedan fuera de las ventanas objetivo de conciliacion.
 # ============================================================
 
 import argparse
@@ -35,9 +45,9 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from producer_flink import validate_event  # noqa: E402
+from common import event_contract  # noqa: E402
 
 
 STREAM_DEFAULT = "data-engineering-local-stream"
@@ -68,7 +78,18 @@ INVALID_KINDS = (
     "wrong_currency",
 )
 
-VALID_CASES = ("valid", "duplicate", "out_of_order", "late")
+VALID_CASES = ("valid", "duplicate", "out_of_order", "late", "advance")
+
+# Fase de publicacion de cada caso (ver encabezado).
+PHASE_OF_CASE = {
+    "valid": "main",
+    "duplicate": "main",
+    "out_of_order": "main",
+    "advance": "advance",
+    "late": "late_invalid",
+    "invalid": "late_invalid",
+}
+PHASES = ("main", "advance", "late_invalid")
 
 FORBIDDEN_AWS_VARS = (
     "AWS_PROFILE",
@@ -109,6 +130,8 @@ class GenerationConfig:
     users: int = 50
     min_amount: float = 10.0
     max_amount: float = 5000.0
+    close_window: bool = False
+    advance_per_shard: int = 1
 
     def check(self):
         if not 1 <= self.count <= 100000:
@@ -134,6 +157,8 @@ class GenerationConfig:
             raise ValueError("users debe ser positivo")
         if not 0.01 <= self.min_amount <= self.max_amount <= 50000:
             raise ValueError("importes fuera del contrato (0.01 a 50000)")
+        if not 1 <= self.advance_per_shard <= 100:
+            raise ValueError("advance_per_shard debe estar entre 1 y 100")
 
 
 def format_ts(value):
@@ -147,16 +172,24 @@ def parse_ts(value):
 
 
 def is_contract_event(event):
-    """Contrato efectivo de las ramas: validate_event (productor y consumidor)
-    mas transaction_id con formato UUID, que el consumidor exige al persistir
-    (validate_event solo comprueba que sea texto no vacio)."""
-    if not isinstance(event, dict) or not validate_event(event):
-        return False
-    try:
-        uuid.UUID(event["transaction_id"])
-    except ValueError:
-        return False
-    return True
+    """Contrato comun de las ramas (common/event_contract.py, equivalente a
+    EventContract.java): validate_event historico mas UUID de transaction_id."""
+    return event_contract.check_event(event).valid
+
+
+def window_bounds_ms(timestamp_ms, window_seconds):
+    """Ventana tumbling alineada a epoch (igual que Flink, offset 0)."""
+    size = window_seconds * 1000
+    start = (timestamp_ms // size) * size
+    return start, start + size
+
+
+def to_ms(value):
+    return (value - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(milliseconds=1)
+
+
+def from_ms(value):
+    return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=value)
 
 
 # ============================================================
@@ -247,11 +280,26 @@ def generate_batch(cfg):
         items.insert(pos, {"case": "invalid", "invalid_kind": kind, "event": bad, "raw": raw,
                            "key_source": base})
 
+    # Avance temporal: al final del lote, posterior a la ultima ventana objetivo
+    # mas watermark y margen; una partition key por mitad del espacio de hash.
+    if cfg.close_window:
+        advance_ms = advance_time_ms(items, cfg)
+        for half in ("lower", "upper"):
+            for k in range(cfg.advance_per_shard):
+                tid = _advance_id(cfg.seed, half, k)
+                event = _new_event(cfg, rng, next_index, from_ms(advance_ms + k))
+                next_index += 1
+                event["transaction_id"] = tid
+                items.append({"case": "advance", "event": event, "target_half": half})
+
     records = []
     for seq, item in enumerate(items):
         event = item["event"]
         source = item.get("key_source") or event
-        if cfg.partition_key == "transaction_id":
+        if item["case"] == "advance":
+            # Siempre por su transaction_id: elegido para caer en la mitad buscada.
+            key = source["transaction_id"]
+        elif cfg.partition_key == "transaction_id":
             key = source["transaction_id"]
         elif cfg.partition_key == "user_id":
             key = source["user_id"]
@@ -261,17 +309,56 @@ def generate_batch(cfg):
         record = {
             "seq": seq,
             "case": item["case"],
+            "phase": PHASE_OF_CASE[item["case"]],
             "partition_key": key,
             "hash_half": hash_half(key),
             "transaction_id": source["transaction_id"],
             "event_time": source["timestamp"],
             "data": data,
         }
-        for extra in ("invalid_kind", "duplicate_of", "delay_ms", "lag_seconds"):
+        for extra in ("invalid_kind", "duplicate_of", "delay_ms", "lag_seconds", "target_half"):
             if extra in item:
                 record[extra] = item[extra]
         records.append(record)
     return records
+
+
+def target_bounds_ms(items_or_records, cfg):
+    """Ventanas objetivo: desde la ventana del primer evento de la fase main
+    hasta el fin de la ventana de su ultimo evento (valid, duplicate, out_of_order)."""
+    times = []
+    for i in items_or_records:
+        if i["case"] in ("valid", "duplicate", "out_of_order"):
+            ts = i["event"]["timestamp"] if "event" in i else json.loads(i["data"])["timestamp"]
+            times.append(to_ms(parse_ts(ts)))
+    first_start, _ = window_bounds_ms(min(times), cfg.window_seconds)
+    _, last_end = window_bounds_ms(max(times), cfg.window_seconds)
+    return first_start, last_end
+
+
+def advance_time_ms(items_or_records, cfg):
+    # Un evento con ts >= fin + watermark lleva el watermark (ts - watermark - 1 ms)
+    # hasta fin - 1 ms o mas: Flink cierra la ventana. El margen agrega holgura.
+    _, last_end = target_bounds_ms(items_or_records, cfg)
+    return last_end + (cfg.watermark_seconds + cfg.late_margin_seconds) * 1000
+
+
+def _advance_id(seed, half, k):
+    # UUID determinista cuya partition key cae en la mitad pedida del hash.
+    attempt = 0
+    while True:
+        tid = str(uuid.uuid5(ID_NAMESPACE, f"{seed}:advance:{half}:{k}:{attempt}"))
+        if hash_half(tid) == half:
+            return tid
+        attempt += 1
+
+
+def batch_fingerprint(records):
+    """Huella del lote: permite publicar cada fase sobre el mismo lote regenerado."""
+    digest = hashlib.sha256()
+    for r in records:
+        digest.update(f"{r['seq']}|{r['phase']}|{r['partition_key']}|{r['data']}\n".encode("utf-8"))
+    return digest.hexdigest()
 
 
 def hash_half(partition_key):
@@ -314,12 +401,25 @@ def validate_batch(records, cfg):
             limit = max_time - timedelta(seconds=cfg.watermark_seconds + cfg.window_seconds)
             if ts > limit:
                 problems.append(f"seq {r['seq']}: tardio no supera watermark + ventana")
-        if r["case"] in ("valid", "out_of_order", "late"):
+        elif r["case"] == "advance":
+            _, last_end = target_bounds_ms(records, cfg)
+            if to_ms(ts) < last_end + cfg.watermark_seconds * 1000:
+                problems.append(f"seq {r['seq']}: avance no cierra la ultima ventana objetivo")
+            if r["hash_half"] != r.get("target_half"):
+                problems.append(f"seq {r['seq']}: avance fuera de la mitad de hash buscada")
+        if r["case"] in ("valid", "out_of_order", "late", "advance"):
             if event["transaction_id"] in by_id:
                 problems.append(f"seq {r['seq']}: transaction_id repetido no declarado")
             by_id[event["transaction_id"]] = r["data"]
-        if r["case"] != "late":
+        if r["case"] not in ("late", "advance"):
             max_time = ts if max_time is None or ts > max_time else max_time
+    if cfg.close_window:
+        halves = {r["hash_half"] for r in records if r["case"] == "advance"}
+        if halves != {"lower", "upper"}:
+            problems.append("avance temporal sin cobertura de ambas mitades de hash")
+        last_main = max(r["seq"] for r in records if r["phase"] == "main")
+        if any(r["seq"] < last_main for r in records if r["case"] == "advance"):
+            problems.append("avance temporal intercalado antes de la fase main")
     return problems
 
 
@@ -333,16 +433,38 @@ def summarize(records, cfg):
             etype = json.loads(r["data"])["event_type"]
             types[etype] = types.get(etype, 0) + 1
     unique = len({r["transaction_id"] for r in records if r["case"] in ("valid", "out_of_order", "late")})
+    phases = {}
+    for r in records:
+        phases[r["phase"]] = phases.get(r["phase"], 0) + 1
     config = asdict(cfg)
     config["base_time"] = format_ts(cfg.base_time)
-    return {
+    first_start, last_end = target_bounds_ms(records, cfg)
+    late_windows = sorted({window_bounds_ms(to_ms(parse_ts(r["event_time"])), cfg.window_seconds)[0]
+                           for r in records if r["case"] == "late"})
+    summary = {
         "records": len(records),
+        "batch_fingerprint": batch_fingerprint(records),
         "unique_valid_transactions": unique,
         "cases": dict(sorted(cases.items())),
+        "phases": {name: phases.get(name, 0) for name in PHASES},
         "event_types": dict(sorted(types.items())),
         "hash_halves_estimate": dict(sorted(halves.items())),
+        # Ventanas objetivo de conciliacion [inicio, fin): solo eventos de la fase main.
+        "target_windows": {"start": format_ts(from_ms(first_start)), "end": format_ts(from_ms(last_end))},
+        "late_event_windows": [format_ts(from_ms(w)) for w in late_windows],
         "config": config,
     }
+    advance = [r for r in records if r["case"] == "advance"]
+    if advance:
+        advance_ms = to_ms(parse_ts(min(r["event_time"] for r in advance)))
+        summary["advance"] = {
+            "transaction_ids": [r["transaction_id"] for r in advance],
+            "event_time": format_ts(from_ms(advance_ms)),
+            "window_start": format_ts(from_ms(window_bounds_ms(advance_ms, cfg.window_seconds)[0])),
+            # Watermark minimo esperado cuando ambos shards recibieron su avance.
+            "expected_watermark_at_least": format_ts(from_ms(advance_ms - cfg.watermark_seconds * 1000 - 1)),
+        }
+    return summary
 
 
 # ============================================================
@@ -411,11 +533,31 @@ def check_localstack_container(project, port, run=subprocess.run):
 # 5. PUBLICACION (SIN REINTENTOS AUTOMATICOS)
 # ============================================================
 
+def select_phase(records, phase, expect_fingerprint):
+    """Registros de la fase pedida. Una fase parcial exige la huella del lote
+    completo, para publicar todas las fases sobre el mismo lote regenerado."""
+    if phase == "all":
+        return records
+    if phase not in PHASES:
+        raise ValueError(f"Fase desconocida: {phase}")
+    fingerprint = batch_fingerprint(records)
+    if not expect_fingerprint:
+        raise ValueError("--phase parcial requiere --expect-fingerprint (huella del lote en modo generate)")
+    if expect_fingerprint != fingerprint:
+        raise ValueError("La huella no coincide: los parametros no regeneran el mismo lote")
+    selected = [r for r in records if r["phase"] == phase]
+    if not selected:
+        raise ValueError(f"La fase {phase} no tiene registros en este lote")
+    return selected
+
+
 def publish(records, args):
     endpoint = local_endpoint(args.localstack_port)
     check_project(args.project)
     if not args.confirm_publish:
         raise ValueError("publish requiere --confirm-publish")
+    fingerprint = batch_fingerprint(records)
+    records = select_phase(records, args.phase, args.expect_fingerprint)
     if any(r["case"] == "invalid" for r in records) and not args.allow_invalid:
         raise ValueError("El lote contiene invalidos: publicar solo con --allow-invalid "
                          "cuando Flink y el consumidor los manejen")
@@ -445,6 +587,7 @@ def publish(records, args):
     sent = 0
     with open(args.publish_log, "x", encoding="utf-8") as log:
         log.write(json.dumps({"stream_arn": arn, "project": args.project, "endpoint": endpoint,
+                              "phase": args.phase, "batch_fingerprint": fingerprint,
                               "records": len(records), "utc": format_ts(datetime.now(timezone.utc))}) + "\n")
         log.flush()
         for r in records:
@@ -456,7 +599,8 @@ def publish(records, args):
                 log.flush()
                 raise RuntimeError(f"Publicacion detenida en seq {r['seq']} tras {sent} registros; "
                                    "no se reintenta. Revisar el registro antes de reenviar.") from exc
-            log.write(json.dumps({"seq": r["seq"], "case": r["case"], "shard": response["ShardId"],
+            log.write(json.dumps({"seq": r["seq"], "case": r["case"], "phase": r["phase"],
+                                  "transaction_id": r["transaction_id"], "shard": response["ShardId"],
                                   "sequence": response["SequenceNumber"]}) + "\n")
             log.flush()
             sent += 1
@@ -487,6 +631,12 @@ def build_parser():
     p.add_argument("--late-margin-seconds", type=int, default=5)
     p.add_argument("--partition-key", choices=("transaction_id", "user_id", "fixed"), default="transaction_id")
     p.add_argument("--fixed-partition-key", default="capstone-fixed")
+    p.add_argument("--close-window", action="store_true",
+                   help="Agregar eventos de avance temporal en ambos shards (fase advance)")
+    p.add_argument("--advance-per-shard", type=int, default=1)
+    p.add_argument("--phase", choices=("all",) + PHASES, default="all",
+                   help="Fase a publicar (publish); una fase parcial exige --expect-fingerprint")
+    p.add_argument("--expect-fingerprint", help="Huella del lote informada por generate")
     p.add_argument("--output", help="Archivo JSONL nuevo con los registros generados")
     p.add_argument("--project", help="Proyecto Compose del laboratorio (publish)")
     p.add_argument("--localstack-port", type=int, help="Puerto LocalStack publicado (publish)")
@@ -512,6 +662,7 @@ def config_from_args(args):
         invalid=args.invalid, window_seconds=args.window_seconds,
         watermark_seconds=args.watermark_seconds, late_margin_seconds=args.late_margin_seconds,
         partition_key=args.partition_key, fixed_partition_key=args.fixed_partition_key,
+        close_window=args.close_window, advance_per_shard=args.advance_per_shard,
     )
 
 
