@@ -731,6 +731,74 @@ Las demás mejoras del checklist (deduplicación, late events, parametrización 
   - Sin cambios en Terraform ni en el job Flink. Ningún ítem pasó a `[x]`: falta la validación con eventos.
   - Riesgo: los cambios en `flink-app/src/test` y `pom.xml` hacen que el control de frescura del script de submit exija `mvn package` antes del próximo Plan o Submit; el código principal del job no cambió.
 
+### Primer lote integrado — preparación y ejecución en gen4 (09/12/2026)
+
+- **Consolidación de 1.5.C:** commit `4dbfe37` publicado en `origin/feature/capstone-realtime` (push normal: 1 commit saliente, sin divergencia, sin secretos, estados, binarios ni `AGENTS.md`; `main` sin cambios; 3 stashes conservados). Pruebas Python sobre el código final: 65 aprobadas, 9 omitidas (integración sin base efímera) y 0 fallidas.
+- **Manifiesto `lote-01`** (fuera del repositorio: `%LOCALAPPDATA%\DataEngineering\capstone-runs\batches\lote-01\`, con `manifest.jsonl`, `summary.json` y `expected.txt`):
+  - Semilla 2026; base `2026-12-09T12:00:30Z`; huella `276f47d0c1fc9db15512d960da4af4e159b2991998e7e52a72819fad166542df`.
+  - 60 registros: `main` 48, `advance` 2 (uno por mitad de hash) y `late_invalid` 10.
+- **Esperados, calculados de forma independiente** a partir del manifiesto, sin funciones del productor:
+  - PostgreSQL: 49 filas (47 de negocio + 2 de avance) y 7 rechazados.
+  - Flink: 44 transacciones en las ventanas 12:00 y 12:01; `late_events` 3, todas en la ventana 11:59; `invalid_events` 7; 4 duplicados exactos descartados.
+  - Avance en la ventana 12:02, abierta y excluida.
+  - Universo de conciliación: ventanas 11:59, 12:00 y 12:01 por tipo. Se cumple `PostgreSQL = Iceberg + late_events` en conteos e importes en los 5 grupos; la ventana 11:59 existe solo en PostgreSQL y en `late_events`.
+  - Watermark mínimo tras el avance: `12:02:04.999`.
+- **Bloqueo inicial:** Docker Desktop estaba cerrado al retomar, con todos los contenedores de gen3 detenidos. Con `PERSISTENCE=0` existe riesgo de pérdida del stream, S3 (Bronze e Iceberg) y Firehose de gen3, y el job Flink no se conserva sin HA; esto es un riesgo, no una pérdida comprobada. Si los recursos faltaran, el catálogo JDBC de gen3 conservaría referencias a metadatos Iceberg inexistentes. No se publicó ningún evento en gen3.
+- **Estado observado de gen3 (solo lectura, sin intervenir):**
+  - LocalStack, PostgreSQL, JobManager y TaskManager salieron con código 255 (cierre abrupto de Docker); `checkpoint-init`, con 0.
+  - Por su política de reinicio, `ingest-consumer` salió con 75 y `mv-refresh` quedó en ejecución pero no saludable.
+  - El volumen de LocalStack de gen3 contiene solo `cache`, `lib`, `logs` y `tmp` (76 KB), sin directorio `state`. Es evidencia indirecta de que no hay instantánea persistida; la pérdida no se verificó porque LocalStack de gen3 no se inició.
+  - Estados, volúmenes y checkpoints de gen3, L4568 y L4569 conservados; `urban-data-control-plane` arrancó solo por su política de reinicio y no se tocó.
+- **Reconstrucción gen4** (`data-engineering-capstone-gen4`; LocalStack 4571, PostgreSQL 5436, Flink UI 8084), con los scripts existentes de sesión, bootstrap y despliegue:
+  - Volúmenes nuevos `gen4_localstack_data`, `gen4_postgres_data` y `gen4_flink_checkpoints`.
+  - Directorio de ejecución nuevo `capstone-runs\data-engineering-capstone-gen4\`; backend nuevo; catálogo JDBC nuevo; cuenta STS `000000000000`.
+  - Bootstrap: plan auditado de 4 creaciones (SHA256 `A9ED9DC5…3DEA`), aplicado 4/4; versionado, AES256 y bloqueo público.
+  - Infraestructura modular: plan auditado de 25 creaciones, 0 modificaciones y 0 eliminaciones (SHA256 `2934B117…40AA`), aplicado 25/25; estado remoto respaldado (SHA256 `8DBA84A4…9866`); idempotencia con 0 cambios; override auditado y retirado; backend original intacto. Ejecución `modular-automation-45d277e4c31b495aab085ac0814f2aa6`.
+  - PostgreSQL 16.16 inicializado con los scripts 01, 02 (migración 001) y 99, sin errores; 8 roles; `mv_refresh_log` presente.
+- **Compilación y submit:**
+  - `mvn package`: 17/17 pruebas. JAR SHA256 `7E4F04F6…FDC1E` (161269417 bytes), sin clases `org/postgresql` ni de prueba; el JAR anterior `7954eb5f…45cc` quedó respaldado.
+  - Imagen Flink propia reutilizada. Submit en modo Plan con 14/14 controles; Submit sin restaurar checkpoints.
+  - JobID `74c5d561745bd1f795095df9a04e1e00`, RUNNING, único job.
+  - No se repitieron la regresión del classloader ni las pruebas del script de submit.
+- **Línea de base antes de publicar:** 1 checkpoint completado, 0 excepciones, 0 errores JDBC, 3 tablas Iceberg; PostgreSQL 0/0/0; consumidor sondeando 2 shards; refresco OK; stream con 0/0 registros; Bronze con 0 objetos. El manifiesto regenerado es idéntico y la huella coincide completa: el cambio de laboratorio no altera los eventos.
+- **Publicación por fases** (resultados en `publish-gen4-main.jsonl`, `publish-gen4-advance.jsonl` y `publish-gen4-late_invalid.jsonl`, junto al manifiesto):
+  - `main`: 48/48 aceptados (shard 0: 25, shard 1: 23), 0 errores.
+    - Consumidor: 44 insertados, 4 duplicados.
+    - Flink: 48 → deduplicación → 44 (`duplicateEventsDiscarded` = 4).
+    - Watermark `12:00:57.999`: ventanas todavía abiertas, como se esperaba.
+  - `advance`: 2/2, uno por shard. El watermark efectivo llegó exactamente a `2026-12-09T12:02:04.999Z` (~30 s).
+    - Tras el checkpoint siguiente, `transaction_metrics` mostró las 4 filas de 12:00 y 12:01 con conteos e importes esperados.
+  - `late_invalid`: 10/10 (shard 0: 3 inválidos; shard 1: 4 inválidos y 3 tardíos), 0 errores. Publicada solo después de comprobar el cierre de las ventanas.
+  - No hubo reenvíos.
+- **Validación (esperado = obtenido en todos los controles):**
+
+  | Control | Esperado | Obtenido |
+  |---|---|---|
+  | Bronze | 60 registros | 6 objetos bajo `bronze/ingesta/2026/12/09/13/`; 10664 bytes = suma de los 60 payloads del manifiesto. Comprobación de contenido: cada objeto se segmentó de forma unívoca en payloads del manifiesto (sin prefijos ambiguos ni bytes sin reconocer; 25, 23, 1, 1, 3 y 7 registros); el multiconjunto obtenido es idéntico al del manifiesto (56 payloads distintos, 4 con multiplicidad 2 = los 4 duplicados exactos) |
+  | PostgreSQL `kinesis_events` | 49 | 49 (49 `transaction_id` distintos) |
+  | PostgreSQL rechazados | 7 | 7, un motivo cada uno (shard 0: 3, shard 1: 4) |
+  | Checkpoints del consumidor | 2 shards | 2, con secuencias finales de cada shard; 0 errores, 0 reintentos, 0 reinicios |
+  | Refresco de la vista | posterior a las nuevas filas, 49 filas | OK con `row_count` 49, `max_arrival` 13:47:53 y fin 13:48:22 |
+  | Flink agregadas | 44 | 44 (importe 123065.00) |
+  | `late_events` | 3, ventana 11:59, 8350.45 | 3 PURCHASE, `window_closed`, 8350.45 |
+  | `invalid_events` | 7 | 7, motivos coincidentes con PostgreSQL |
+  | Duplicados descartados | 4 | 4 en Flink (53 → 49) y 4 en el consumidor |
+  | Job Flink | RUNNING, checkpoints OK | RUNNING; 14 checkpoints completados, 0 fallidos, 0 excepciones, 0 errores JDBC |
+
+- **Conciliación de ventanas cerradas** (PostgreSQL = Iceberg + `late_events`, conteo/importe):
+
+  | Ventana | Tipo | PostgreSQL | Iceberg | `late_events` |
+  |---|---|---|---|---|
+  | 11:59 | PURCHASE | 3 / 8350.45 | sin grupo | 3 / 8350.45 |
+  | 12:00 | PURCHASE | 29 / 79211.29 | 29 / 79211.29 | 0 |
+  | 12:00 | REFUND | 4 / 11587.00 | 4 / 11587.00 | 0 |
+  | 12:01 | PURCHASE | 7 / 19980.68 | 7 / 19980.68 | 0 |
+  | 12:01 | REFUND | 4 / 12286.03 | 4 / 12286.03 | 0 |
+
+  La ventana 12:02 (2 PURCHASE de avance, 3116.16 en PostgreSQL) queda excluida por estar abierta. Iceberg guarda `total_amount` como `double`: la suma de 12:00 PURCHASE se lee 79211.29000000001; la comparación usa redondeo a centavos.
+- **Latencia observada en el emulador:** diferencia `arrival_timestamp − approximate_arrival_timestamp` con media de 4.3 s y máximo de 8.1 s, dominada por el backoff ante el cupo compartido de GetRecords. No se extrapola a AWS.
+- **Alcance:** primera ejecución integrada válida, con lecturas de Iceberg por DuckDB (script temporal fuera del repositorio). No es todavía la corrida definitiva de evidencias: faltan la recuperación de Flink desde checkpoint, el replay del consumidor, la consulta de conciliación versionada en DuckDB y la auditoría desde un clon limpio (1.7). No se cambió ningún ítem a `[x]` en este bloque.
+
 ### Requisitos registrados para la integración (1.6/1.7)
 
 - Enviar eventos válidos de avance temporal en ambos shards activos para cerrar las ventanas que se van a conciliar.
@@ -738,6 +806,7 @@ Las demás mejoras del checklist (deduplicación, late events, parametrización 
 - Excluir de las comparaciones la ventana final, que sigue abierta.
 - Consumidor continuo (F06-04/F06-05): incluir el refresco periódico de `mv_transactions` con el rol de refresco correspondiente y demostrar un refresco posterior a la llegada de nuevos registros.
 - Estado 1.5.C: avance temporal, fases y exclusión de la ventana de avance implementados en el productor; consumidor y refresco activos en gen3. La verificación del watermark y el refresco posterior a nuevas filas quedan para el primer lote.
+- Estado 09/12: verificados en gen4 con `lote-01`: watermark `12:02:04.999` antes de `late_invalid`, ventana 12:02 excluida, refresco con 49 filas posterior a las nuevas filas (ver "Primer lote integrado").
 
 ### Inconsistencias registradas
 
