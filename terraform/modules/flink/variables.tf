@@ -50,9 +50,13 @@ variable "data_bucket_name" {
 # ============================================================
 
 variable "flink_artifact_key" {
-  description = "Ruta del ZIP de Flink dentro del bucket S3"
+  description = "Clave S3 del JAR Java de Flink (uber JAR de Maven)"
   type        = string
-  default     = "artifacts/flink/application.zip"
+
+  validation {
+    condition     = endswith(lower(var.flink_artifact_key), ".jar")
+    error_message = "El artefacto de Managed Flink debe ser el JAR Java del Capstone."
+  }
 }
 
 
@@ -61,7 +65,7 @@ variable "flink_artifact_key" {
 # ============================================================
 
 variable "flink_artifact_version" {
-  description = "Version del objeto ZIP almacenado en S3"
+  description = "Version del objeto JAR almacenado en S3"
   type        = string
 }
 

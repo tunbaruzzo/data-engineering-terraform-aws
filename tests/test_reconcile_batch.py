@@ -210,7 +210,39 @@ class ReconcileSqlTest(unittest.TestCase):
                          "'PURCHASE', 2, 0.30000000000000004, 0.15000000000000002), "
                          "('2026-12-09 12:00:00', '2026-12-09 12:01:00', 'PURCHASE', 1, 1000.0, 1000.0)")
         row = self.run_sql()[("12:00", "PURCHASE")]
-        self.assertEqual((row["metrics_rows"], row["combined_avg"], row["status"]), (2, Decimal("333.43"), "OK"))
+        self.assertEqual((row["metrics_rows"], row["combined_avg"]), (2, Decimal("333.43")))
+        self.assertEqual(row["status"], "SPLIT")  # promedio ponderado correcto, pero agregado partido
+
+    def test_split_is_not_ok_and_is_distinguished_from_mismatch(self):
+        # Escenario del watermark tras restaurar Flink: la ventana 12:01 PURCHASE (a5, a6)
+        # emitida dos veces con conteos parciales. Totales y promedios coinciden entre ramas.
+        self.con.execute("DELETE FROM rc_metrics WHERE event_type = 'PURCHASE' AND minute(window_start) = 1")
+        self.con.execute("INSERT INTO rc_metrics VALUES ('2026-12-09 12:01:00', '2026-12-09 12:02:00', "
+                         "'PURCHASE', 1, 10.01, 10.01), "
+                         "('2026-12-09 12:01:00', '2026-12-09 12:02:00', 'PURCHASE', 1, 20.02, 20.02)")
+        rows = self.run_sql()
+        split = rows[("12:01", "PURCHASE")]
+        self.assertEqual((split["diff_count"], split["diff_amount"], split["metrics_rows"]),
+                         (0, Decimal("0.00"), 2))
+        self.assertTrue(split["avg_branches_ok"] and split["expected_ok"] and split["presence_ok"])
+        self.assertEqual(split["status"], "SPLIT")
+        self.assertIn("agregado parcial Iceberg (2 filas)", split["detail"])
+        self.assertTrue(all(r["status"] == "OK" for key, r in rows.items() if key != ("12:01", "PURCHASE")))
+        self.assertEqual(rb.overall_status(list(rows.values()), True, True), "SPLIT")
+        self.assertEqual(rb.EXIT_CODES["SPLIT"], 3)
+        # Con una diferencia real en otro grupo prevalece MISMATCH; el SPLIT se conserva por grupo.
+        self.con.execute("DELETE FROM rc_pg WHERE transaction_id = 'a4'")
+        rows = self.run_sql()
+        self.assertEqual(rows[("12:00", "REFUND")]["status"], "MISMATCH")
+        self.assertEqual(rows[("12:01", "PURCHASE")]["status"], "SPLIT")
+        self.assertEqual(rb.overall_status(list(rows.values()), True, True), "MISMATCH")
+        self.assertEqual(rb.overall_status(list(rows.values()), True, False), "UNSTABLE")
+        # Un grupo partido que ademas difiere es MISMATCH y el detalle conserva las filas.
+        self.con.execute("UPDATE rc_metrics SET transaction_count = 2 "
+                         "WHERE event_type = 'PURCHASE' AND minute(window_start) = 1 AND total_amount < 15")
+        both = self.run_sql()[("12:01", "PURCHASE")]
+        self.assertEqual(both["status"], "MISMATCH")
+        self.assertIn("agregado parcial Iceberg (2 filas)", both["detail"])
 
     def test_stored_average_incoherent_is_mismatch(self):
         self.con.execute("UPDATE rc_metrics SET average_amount = average_amount + 0.01 WHERE event_type = 'REFUND'")

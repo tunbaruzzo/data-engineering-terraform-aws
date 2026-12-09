@@ -241,10 +241,6 @@ module "redshift" {
   # Integracion con Kinesis.
   kinesis_stream_arn = module.kinesis[0].stream_arn
 
-  # Integracion con Glue Data Catalog.
-  glue_database_name = module.lakehouse.database_name
-  glue_database_arn  = module.lakehouse.database_arn
-
   # Configuracion Redshift Serverless.
   redshift_base_capacity  = var.redshift_base_capacity
   redshift_db_name        = var.redshift_db_name

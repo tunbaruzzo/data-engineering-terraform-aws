@@ -6,6 +6,12 @@
 
 # Aplicacion administrada para procesamiento stateful
 # de transacciones recibidas desde Kinesis Data Streams.
+#
+# Capstone 1.4.C: ejecuta la misma aplicacion Java del
+# laboratorio (flink-app, clase com.dataengineering.LakehouseJob)
+# en modo AWS: catalogo AWS Glue, Amazon S3 y credenciales del
+# rol de ejecucion. El artefacto PyFlink de las preentregas 04
+# y 05 se conserva solo como historico (README_PREENTREGAS.md).
 
 resource "aws_kinesisanalyticsv2_application" "flink" {
 
@@ -17,7 +23,8 @@ resource "aws_kinesisanalyticsv2_application" "flink" {
 
   description = "Procesamiento en tiempo real de transacciones simuladas"
 
-  # Version compatible con PyFlink 1.20.
+  # Apache Flink 1.20 (Java 11), igual que el laboratorio
+  # local (flink.version 1.20.5 en flink-app/pom.xml).
   runtime_environment = "FLINK-1_20"
 
   # Solo procesamiento streaming.
@@ -42,6 +49,8 @@ resource "aws_kinesisanalyticsv2_application" "flink" {
 
     application_code_configuration {
 
+      # Para aplicaciones Java el JAR (uber JAR de Maven) se
+      # publica en S3 y se declara con el tipo ZIPFILE.
       code_content_type = "ZIPFILE"
 
       code_content {
@@ -60,16 +69,10 @@ resource "aws_kinesisanalyticsv2_application" "flink" {
 
     environment_properties {
 
-      # Archivos que AWS ejecutara desde el ZIP.
-      property_group {
-
-        property_group_id = "kinesis.analytics.flink.run.options"
-
-        property_map = {
-          "python"  = "main.py"
-          "jarfile" = "lib/pyflink-dependencies.jar"
-        }
-      }
+      # Grupos leidos por RuntimeConfig.forAws mediante
+      # KinesisAnalyticsRuntime.getApplicationProperties().
+      # No se declaran endpoints, credenciales ni JDBC: el job
+      # los rechaza en modo AWS.
 
       # Configuracion de nuestro stream de entrada.
       property_group {
@@ -92,12 +95,60 @@ resource "aws_kinesisanalyticsv2_application" "flink" {
         property_group_id = "LakehouseConfig"
 
         property_map = {
-          "catalog.database"  = "lakehouse_db"
-          "catalog.warehouse" = "s3://${var.data_bucket_name}/lakehouse/"
-          "aws.region"        = var.aws_region
+          # Activacion explicita del modo AWS.
+          "runtime.mode" = "aws"
+
+          # Catalogo Glue; la base y transaction_metrics las
+          # declara modules/lakehouse. late_events e
+          # invalid_events las crea el job en
+          # s3://<bucket>/lakehouse/<tabla>/.
+          "catalog.type"          = "glue"
+          "catalog.name"          = "glue_catalog"
+          "catalog.database"      = "lakehouse_db"
+          "catalog.metrics_table" = "transaction_metrics"
+          "catalog.warehouse"     = "s3://${var.data_bucket_name}/lakehouse/"
+          "aws.region"            = var.aws_region
+
+          # Escritura Iceberg con paralelismo 1, como en local.
+          "sink.parallelism" = "1"
         }
       }
 
+      # --------------------------------------------------------
+      # PARAMETROS TEMPORALES Y DE CUARENTENA
+      # --------------------------------------------------------
+
+      # Mismas claves y valores que las variables FLINK_* del
+      # laboratorio. El intervalo de checkpoints no se declara
+      # aqui: lo fija checkpoint_configuration.
+      property_group {
+
+        property_group_id = "JobSettings"
+
+        property_map = {
+          "FLINK_WINDOW_SECONDS"           = "60"
+          "FLINK_WATERMARK_SECONDS"        = "10"
+          "FLINK_IDLENESS_SECONDS"         = "30"
+          "FLINK_ALLOWED_LATENESS_SECONDS" = "0"
+          "FLINK_DEDUP_TTL_HOURS"          = "24"
+          "FLINK_LATE_TABLE"               = "late_events"
+          "FLINK_INVALID_TABLE"            = "invalid_events"
+        }
+      }
+
+    }
+
+    # ========================================================
+    # SNAPSHOTS DE LA APLICACION
+    # ========================================================
+
+    # Equivalente administrado de los checkpoints retenidos
+    # del laboratorio: permite detener, actualizar y reanudar
+    # la aplicacion conservando el estado (deduplicacion y
+    # ventanas). Los UID de los operadores son los mismos.
+    application_snapshot_configuration {
+
+      snapshots_enabled = true
     }
 
     # ========================================================
@@ -116,7 +167,9 @@ resource "aws_kinesisanalyticsv2_application" "flink" {
 
         checkpointing_enabled = true
 
-        # Un checkpoint cada 60 segundos.
+        # Un checkpoint cada 60 segundos (mismo valor que
+        # FLINK_CHECKPOINT_INTERVAL_SECONDS en local). En modo
+        # AWS el job no configura checkpoints por codigo.
         checkpoint_interval = 60000
 
         # Pausa minima de 5 segundos entre checkpoints.
@@ -144,7 +197,8 @@ resource "aws_kinesisanalyticsv2_application" "flink" {
 
         configuration_type = "CUSTOM"
 
-        # Una tarea paralela inicial.
+        # Una tarea paralela inicial. En modo AWS el job no fija
+        # el paralelismo por codigo.
         parallelism = 1
 
         # Una tarea paralela por KPU.

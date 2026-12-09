@@ -82,18 +82,11 @@ variable "kinesis_kms_key_arn" {
 
 
 # ============================================================
-# 4. INTEGRACION CON GLUE DATA CATALOG
+# 4. INTEGRACION CON GLUE DATA CATALOG (RETIRADA)
 # ============================================================
 
-variable "glue_database_name" {
-  description = "Nombre de la base Lakehouse en Glue"
-  type        = string
-}
-
-variable "glue_database_arn" {
-  description = "ARN de la base Lakehouse en Glue"
-  type        = string
-}
+# Capstone 1.4.C (F06-01): el rol de Redshift no lee Glue; se
+# retiraron glue_database_name y glue_database_arn.
 
 
 # ============================================================

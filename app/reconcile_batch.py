@@ -19,7 +19,9 @@
 # - Extensiones solo con LOAD (sin descargas): postgres, httpfs, iceberg.
 #
 # Salida: 0 = OK; 1 = MISMATCH o control del lote fallido;
-#         2 = error de configuracion, conexion o lectura inestable.
+#         2 = error de configuracion, conexion o lectura inestable;
+#         3 = SPLIT: ramas coincidentes, pero algun grupo tiene varias filas
+#             en transaction_metrics (agregado parcial; ver reconcile_batch.sql).
 #
 # Uso (PowerShell, laboratorio gen4):
 #   .venv\Scripts\python.exe -B app\reconcile_batch.py `
@@ -47,7 +49,8 @@ TOOL_VERSION = "1"
 ALLOWED_DB_USERS = ("duckdb_app",)
 LOOPBACK_NAMES = ("localhost",)
 CENTS = Decimal("0.01")
-EXIT_OK, EXIT_MISMATCH, EXIT_ERROR = 0, 1, 2
+EXIT_OK, EXIT_MISMATCH, EXIT_ERROR, EXIT_SPLIT = 0, 1, 2, 3
+EXIT_CODES = {"OK": EXIT_OK, "MISMATCH": EXIT_MISMATCH, "UNSTABLE": EXIT_ERROR, "SPLIT": EXIT_SPLIT}
 ICEBERG_TABLES = ("transaction_metrics", "late_events")
 ICEBERG_LOCATION = re.compile(
     r"^s3://lakehouse/warehouse/lakehouse_db/(?P<table>[a-z_]+)/metadata/"
@@ -301,6 +304,21 @@ def check_excluded(con, window_from, window_to, window_seconds):
                        "window_start_utc": window.strftime("%Y-%m-%dT%H:%M:%SZ") if window else None,
                        "outside_universe": outside, "ok": in_pg == 1 and in_late == 0 and outside})
     return checks
+
+
+def overall_status(rows, lot_ok, stable):
+    """Estado global: UNSTABLE > MISMATCH > SPLIT > OK.
+
+    SPLIT nunca se informa como OK: los totales coinciden, pero algun grupo
+    llego partido en varias filas de transaction_metrics.
+    """
+    if not stable:
+        return "UNSTABLE"
+    if not rows or not lot_ok or any(r["status"] == "MISMATCH" for r in rows):
+        return "MISMATCH"
+    if any(r["status"] == "SPLIT" for r in rows):
+        return "SPLIT"
+    return "OK"
 
 
 def summarize(rows):
@@ -558,11 +576,10 @@ def run(argv=None):
     con.close()
 
     totals = summarize(rows)
-    mismatches = [r for r in rows if r["status"] != "OK"]
+    mismatches = [r for r in rows if r["status"] == "MISMATCH"]
+    splits = [r for r in rows if r["status"] == "SPLIT"]
     lot_ok &= all(check["ok"] for check in excluded_checks) and freshness["ok"]
-    status = "OK" if rows and not mismatches and lot_ok and stable else "MISMATCH"
-    if not stable:
-        status = "UNSTABLE"
+    status = overall_status(rows, lot_ok, stable)
 
     print(f"DuckDB {duckdb.__version__} | extensiones {extensions}")
     print(f"PostgreSQL {args.pg_user}@{args.pg_host}:{args.pg_port}/{args.pg_db} (READ_ONLY) | S3 {s3_endpoint}")
@@ -593,7 +610,8 @@ def run(argv=None):
     print(f"Totales: PostgreSQL {totals['pg_count']} / {totals['pg_amount']} | Iceberg {totals['metrics_count']} / "
           f"{totals['metrics_amount']} | tardios {totals['late_count']} / {totals['late_amount']} | "
           f"diferencia {totals['diff_count']} / {totals['diff_amount']}")
-    print(f"Lectura estable: {stable} | Grupos: {len(rows)} | MISMATCH: {len(mismatches)} | Estado: {status}")
+    print(f"Lectura estable: {stable} | Grupos: {len(rows)} | MISMATCH: {len(mismatches)} | "
+          f"SPLIT: {len(splits)} | Estado: {status}")
 
     if args.output:
         evidence = {
@@ -615,9 +633,7 @@ def run(argv=None):
             json.dump(evidence, handle, ensure_ascii=False, indent=2, default=to_json)
         print(f"Evidencia JSON: {args.output}")
 
-    if status == "UNSTABLE":
-        return EXIT_ERROR
-    return EXIT_OK if status == "OK" else EXIT_MISMATCH
+    return EXIT_CODES[status]
 
 
 def main(argv=None):

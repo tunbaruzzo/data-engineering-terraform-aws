@@ -3,14 +3,20 @@ package com.dataengineering;
 // ============================================================
 // DATA ENGINEERING - CAPSTONE REALTIME
 // KINESIS -> FLINK -> ICEBERG
-// JDBC CATALOG + POSTGRESQL + LOCALSTACK
+// LOCAL: JDBC CATALOG + POSTGRESQL + LOCALSTACK
+// AWS: GLUE CATALOG + AMAZON S3 (Managed Service for Apache Flink)
 // Base: Pre-entrega 05. Capstone 1.6: parser tolerante, watermarks por
 // shard, deduplicacion con TTL, tardios e invalidos en cuarentena Iceberg.
 // ============================================================
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Properties;
+
+// Propiedades de ejecucion de Managed Service for Apache Flink
+import com.amazonaws.services.kinesisanalytics.runtime.KinesisAnalyticsRuntime;
 
 // Apache Flink
 import org.apache.flink.api.common.functions.AggregateFunction;
@@ -59,108 +65,49 @@ import org.apache.iceberg.types.Types;
 
 public class LakehouseJob {
 
-    // ========================================================
-    // CONFIGURACION GENERAL
-    // ========================================================
-
-    private static final String REGION = requiredEnv("AWS_REGION");
-
-    private static final String ENDPOINT =
-            requiredLocalEndpoint();
-
-    private static final String WAREHOUSE =
-            requiredEnv("FLINK_WAREHOUSE_URI");
-
-    private static final String CATALOG_NAME =
-            requiredEnv("FLINK_CATALOG_NAME");
-
-    private static final String DATABASE =
-            requiredEnv("FLINK_ICEBERG_DATABASE");
-
-    private static final String TABLE =
-            requiredEnv("FLINK_ICEBERG_TABLE");
-
     private static final Logger LOG = LoggerFactory.getLogger(LakehouseJob.class);
 
     // ========================================================
-    // CONFIGURACION DE CREDENCIALES
+    // CONFIGURACION DE EJECUCION (LOCAL O AWS)
     // ========================================================
 
-    private static String requiredEnv(String name) {
+    // LOCAL: un argumento (ARN del stream) y variables de entorno del
+    // laboratorio. AWS: sin argumentos; propiedades de Managed Flink.
+    // RuntimeConfig valida cada modo antes de cualquier conexion.
+    static RuntimeConfig resolveConfig(String[] args) {
 
-        String value = System.getenv(name);
+        if (args.length > 0) {
 
-        if (value == null || value.isBlank()) {
+            return RuntimeConfig.forLocal(System.getenv(), args);
+        }
+
+        Map<String, Properties> groups;
+
+        try {
+
+            groups = KinesisAnalyticsRuntime.getApplicationProperties();
+
+        } catch (IOException e) {
+
             throw new IllegalStateException(
-                    "Variable de entorno requerida: " + name
+                    "No se pudieron leer las propiedades de Managed Flink", e
             );
         }
 
-        return value;
+        return RuntimeConfig.forAws(groups, System.getenv());
     }
 
     // ========================================================
-    // CATALOGO JDBC DE ICEBERG
+    // CATALOGO ICEBERG: JDBC (LOCAL) O GLUE (AWS)
     // ========================================================
 
-    // El job JDBC local no debe conectarse a AWS real.
-    private static String requiredLocalEndpoint() {
-        String endpoint = requiredEnv("FLINK_LOCALSTACK_ENDPOINT");
-        if (!"http://localstack:4566".equals(endpoint)) {
-            throw new IllegalStateException("Endpoint LocalStack interno no autorizado");
-        }
-        return endpoint;
-    }
-
-    private static int positiveIntEnv(String name) {
-        int value = Integer.parseInt(requiredEnv(name));
-        if (value < 1) {
-            throw new IllegalArgumentException("Valor positivo requerido: " + name);
-        }
-        return value;
-    }
-
-    private static CatalogLoader createCatalogLoader() {
-
-        Map<String, String> properties = new HashMap<>();
-
-        properties.put(
-                "uri",
-                requiredEnv("FLINK_CATALOG_JDBC_URL")
-        );
-
-        properties.put(
-                "jdbc.user",
-                requiredEnv("POSTGRES_USER")
-        );
-
-        properties.put(
-                "jdbc.password",
-                requiredEnv("POSTGRES_PASSWORD")
-        );
-
-        properties.put("warehouse", WAREHOUSE);
-
-        properties.put(
-                "io-impl",
-                "org.apache.iceberg.aws.s3.S3FileIO"
-        );
-
-        properties.put("s3.endpoint", ENDPOINT);
-
-        properties.put("s3.path-style-access", "true");
-
-        properties.put("client.region", REGION);
-
-        // Credenciales ficticias exclusivas de LocalStack.
-        properties.put("s3.access-key-id", "test");
-        properties.put("s3.secret-access-key", "test");
+    private static CatalogLoader createCatalogLoader(RuntimeConfig config) {
 
         return CatalogLoader.custom(
-                CATALOG_NAME,
-                properties,
+                config.catalogName,
+                new HashMap<>(config.catalogProperties()),
                 new org.apache.hadoop.conf.Configuration(false),
-                "org.apache.iceberg.jdbc.JdbcCatalog"
+                config.catalogImpl
         );
     }
 
@@ -169,6 +116,7 @@ public class LakehouseJob {
     // ========================================================
 
     private static void createIcebergTable(
+            RuntimeConfig config,
             CatalogLoader catalogLoader,
             TableIdentifier identifier,
             Schema schema,
@@ -179,10 +127,18 @@ public class LakehouseJob {
         SupportsNamespaces namespaces =
                 (SupportsNamespaces) catalog;
 
-        Namespace namespace = Namespace.of(DATABASE);
+        Namespace namespace = Namespace.of(config.database);
 
-        // Crear el namespace si todavia no existe.
+        // Crear el namespace si todavia no existe (solo LOCAL). En AWS la
+        // base Glue la administra Terraform y el rol no puede crearla.
         if (!namespaces.namespaceExists(namespace)) {
+
+            if (config.requireExistingNamespace) {
+
+                throw new IllegalStateException(
+                        "La base del catalogo no existe: " + config.database
+                );
+            }
 
             namespaces.createNamespace(namespace);
         }
@@ -203,12 +159,29 @@ public class LakehouseJob {
                 "parquet"
         );
 
-        catalog.createTable(
-                identifier,
-                schema,
-                partitionSpec,
-                tableProperties
-        );
+        // LOCAL: ubicacion por defecto del catalogo JDBC (sin cambios).
+        // AWS: misma convencion que la tabla declarada por Terraform.
+        String location = config.tableLocation(identifier.name());
+
+        if (location == null) {
+
+            catalog.createTable(
+                    identifier,
+                    schema,
+                    partitionSpec,
+                    tableProperties
+            );
+
+        } else {
+
+            catalog.createTable(
+                    identifier,
+                    schema,
+                    partitionSpec,
+                    location,
+                    tableProperties
+            );
+        }
     }
 
     // Mismo esquema utilizado en AWS.
@@ -416,31 +389,20 @@ public class LakehouseJob {
     public static void main(String[] args)
             throws Exception {
 
-        // Inicializar el driver JDBC.
-        Class.forName("org.postgresql.Driver");
+        RuntimeConfig config = resolveConfig(args);
 
-        if (args.length != 1) {
+        // El driver JDBC solo se usa con el catalogo local; en la imagen
+        // Flink del laboratorio esta en /opt/flink/lib (scope provided).
+        if (config.mode == RuntimeConfig.Mode.LOCAL) {
 
-            throw new IllegalArgumentException(
-                    "Se requiere el ARN del stream Kinesis local"
-            );
+            Class.forName("org.postgresql.Driver");
         }
-
-        String streamArn = args[0];
 
         // Parametros temporales y de cuarentena (valores acordados por
-        // defecto; sobrescribibles por variables FLINK_* opcionales).
-        JobSettings settings = JobSettings.fromEnvironment();
+        // defecto; sobrescribibles por FLINK_* o por el grupo JobSettings).
+        JobSettings settings = config.settings;
 
-        if (settings.lateTable.equals(TABLE)
-                || settings.invalidTable.equals(TABLE)) {
-
-            throw new IllegalArgumentException(
-                    "Las tablas de cuarentena deben ser distintas de la tabla de metricas"
-            );
-        }
-
-        LOG.info("Configuracion efectiva del job: {}", settings);
+        LOG.info("Configuracion efectiva del job: {}", config);
 
         // ====================================================
         // ENTORNO DE EJECUCION Y CHECKPOINTING
@@ -450,39 +412,48 @@ public class LakehouseJob {
                 StreamExecutionEnvironment
                         .getExecutionEnvironment();
 
-        env.setParallelism(positiveIntEnv("FLINK_PARALLELISM"));
+        // En AWS el paralelismo y los checkpoints los fija el servicio
+        // (ParallelismConfiguration y CheckpointConfiguration en Terraform).
+        if (config.parallelism != null) {
 
-        // Iceberg confirma los archivos mediante checkpoints.
-        env.enableCheckpointing(
-                settings.checkpointIntervalSeconds * 1000L,
-                CheckpointingMode.EXACTLY_ONCE
-        );
+            env.setParallelism(config.parallelism);
+        }
 
-        env.getCheckpointConfig()
-                .setCheckpointTimeout(120000L);
+        if (config.manageCheckpointing) {
 
-        env.getCheckpointConfig()
-                .setMaxConcurrentCheckpoints(1);
+            // Iceberg confirma los archivos mediante checkpoints.
+            env.enableCheckpointing(
+                    settings.checkpointIntervalSeconds * 1000L,
+                    CheckpointingMode.EXACTLY_ONCE
+            );
+
+            env.getCheckpointConfig()
+                    .setCheckpointTimeout(120000L);
+
+            env.getCheckpointConfig()
+                    .setMaxConcurrentCheckpoints(1);
+        }
 
         // ====================================================
         // INICIALIZAR CATALOGO Y TABLAS
         // ====================================================
 
         CatalogLoader catalogLoader =
-                createCatalogLoader();
+                createCatalogLoader(config);
 
         TableIdentifier metricsTable =
-                TableIdentifier.of(DATABASE, TABLE);
+                TableIdentifier.of(config.database, config.metricsTable);
 
         TableIdentifier lateTable =
-                TableIdentifier.of(DATABASE, settings.lateTable);
+                TableIdentifier.of(config.database, settings.lateTable);
 
         TableIdentifier invalidTable =
-                TableIdentifier.of(DATABASE, settings.invalidTable);
+                TableIdentifier.of(config.database, settings.invalidTable);
 
         Schema metricsSchema = metricsSchema();
 
         createIcebergTable(
+                config,
                 catalogLoader,
                 metricsTable,
                 metricsSchema,
@@ -496,6 +467,7 @@ public class LakehouseJob {
                 : new TableIdentifier[] {lateTable, invalidTable}) {
 
             createIcebergTable(
+                    config,
                     catalogLoader,
                     quarantineTable,
                     quarantineSchema,
@@ -504,20 +476,15 @@ public class LakehouseJob {
         }
 
         // ====================================================
-        // FUENTE KINESIS - LOCALSTACK
+        // FUENTE KINESIS - LOCALSTACK (LOCAL) O KINESIS DATA STREAMS (AWS)
         // ====================================================
 
         Configuration sourceConfig =
                 new Configuration();
 
-        sourceConfig.setString("aws.region", REGION);
-
-        sourceConfig.setString("aws.endpoint", ENDPOINT);
-
-        sourceConfig.setString(
-                "aws.credentials.provider",
-                "ENV_VAR"
-        );
+        // LOCAL: region, endpoint interno y credenciales ficticias por
+        // entorno. AWS: region y cadena por defecto (rol de ejecucion).
+        config.sourceProperties().forEach(sourceConfig::setString);
 
         sourceConfig.set(
                 KinesisSourceConfigOptions.STREAM_INITIAL_POSITION,
@@ -528,7 +495,7 @@ public class LakehouseJob {
         // excepciones y no detiene el job.
         KinesisStreamsSource<ParsedEvent> source =
                 KinesisStreamsSource.<ParsedEvent>builder()
-                        .setStreamArn(streamArn)
+                        .setStreamArn(config.streamArn)
                         .setSourceConfig(sourceConfig)
                         .setDeserializationSchema(
                                 new EventContract.Deserializer()
@@ -547,7 +514,7 @@ public class LakehouseJob {
                 .fromSource(
                         source,
                         EventTime.strategy(settings),
-                        "Kinesis LocalStack",
+                        config.sourceName,
                         TypeInformation.of(ParsedEvent.class)
                 )
 
@@ -646,7 +613,7 @@ public class LakehouseJob {
         // ICEBERG SINKS
         // ====================================================
 
-        int sinkParallelism = positiveIntEnv("FLINK_SINK_PARALLELISM");
+        int sinkParallelism = config.sinkParallelism;
 
         IcebergSink.forRowData(metrics)
 
@@ -682,8 +649,6 @@ public class LakehouseJob {
         // EJECUTAR PIPELINE
         // ====================================================
 
-        env.execute(
-                "Capstone - Local Iceberg Lakehouse"
-        );
+        env.execute(config.jobName);
     }
 }

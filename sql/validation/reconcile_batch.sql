@@ -238,11 +238,22 @@ SELECT
     pg_avg, combined_avg, exp_avg,
     metrics_avg_stored_ok, avg_branches_ok, avg_expected_ok,
     expected_ok, presence_ok,
-    CASE WHEN diff_count = 0 AND diff_amount = 0 AND metrics_window_ok
-              AND metrics_avg_stored_ok AND avg_branches_ok
-              AND coalesce(avg_expected_ok, TRUE)
-              AND coalesce(expected_ok, TRUE) AND coalesce(presence_ok, TRUE)
-         THEN 'OK' ELSE 'MISMATCH'
+    -- MISMATCH: alguna regla de conteo, importe, promedio, presencia o
+    -- esperado falla. SPLIT: todo coincide, pero Iceberg tiene mas de una
+    -- fila para la misma ventana y tipo (agregado parcial). Ocurre, por
+    -- ejemplo, si tras restaurar Flink llega un evento de una ventana ya
+    -- emitida antes de que el watermark (no incluido en el checkpoint)
+    -- vuelva a avanzar. Los totales siguen cuadrando, pero cada fila es
+    -- parcial: no se informa OK. SPLIT detecta ese riesgo residual, no lo
+    -- elimina. MISMATCH tiene precedencia; metrics_rows y el detalle
+    -- conservan la cantidad de filas en ambos casos.
+    CASE WHEN NOT (diff_count = 0 AND diff_amount = 0 AND metrics_window_ok
+                   AND metrics_avg_stored_ok AND avg_branches_ok
+                   AND coalesce(avg_expected_ok, TRUE)
+                   AND coalesce(expected_ok, TRUE) AND coalesce(presence_ok, TRUE))
+              THEN 'MISMATCH'
+         WHEN metrics_rows > 1 THEN 'SPLIT'
+         ELSE 'OK'
     END AS status,
     concat_ws(', ',
         CASE WHEN diff_count <> 0 THEN 'conteo entre ramas' END,
@@ -253,7 +264,9 @@ SELECT
         CASE WHEN avg_expected_ok = FALSE THEN 'promedio esperado' END,
         CASE WHEN expected_ok = FALSE AND NOT in_expected THEN 'grupo no esperado' END,
         CASE WHEN expected_ok = FALSE AND in_expected THEN 'difiere del esperado' END,
-        CASE WHEN presence_ok = FALSE AND in_expected THEN 'presencia inesperada o ausencia' END
+        CASE WHEN presence_ok = FALSE AND in_expected THEN 'presencia inesperada o ausencia' END,
+        CASE WHEN metrics_rows > 1
+             THEN 'agregado parcial Iceberg (' || CAST(metrics_rows AS VARCHAR) || ' filas)' END
     ) AS detail
 FROM averaged
 ORDER BY window_start, event_type

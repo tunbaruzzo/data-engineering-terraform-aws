@@ -5,16 +5,17 @@
 # ============================================================
 
 # ============================================================
-# 1. ARN DINAMICOS DE GLUE DATA CATALOG
+# 1. ALCANCE DEL ROL (CAPSTONE 1.4.C, F06-01)
 # ============================================================
 
-locals {
-
-  glue_catalog_arn = "arn:aws:glue:${var.aws_region}:${var.aws_account_id}:catalog"
-
-  glue_tables_arn = "arn:aws:glue:${var.aws_region}:${var.aws_account_id}:table/${var.glue_database_name}/*"
-
-}
+# El rol se limita a Streaming Ingestion desde Kinesis.
+#
+# Se retiraron los permisos de lectura de AWS Glue: ningun SQL
+# de Redshift del proyecto consulta el catalogo (no hay esquema
+# externo de Glue/Spectrum ni lectura de S3). La consulta del
+# Lakehouse Iceberg en AWS corresponde a Athena
+# (environments/dev/athena_query_iam.tf), equivalente a DuckDB
+# en el laboratorio local.
 
 
 # ============================================================
@@ -104,6 +105,20 @@ data "aws_iam_policy_document" "redshift_access" {
   # ListStreams no admite permisos restringidos
   # a un ARN de stream individual.
   #
+  # Service Authorization Reference (Kinesis Data Streams):
+  # la accion ListStreams no declara tipos de recurso, por lo
+  # que solo admite Resource = "*" (nivel de acceso List).
+  # https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonkinesis.html
+  #
+  # La politica de ejemplo oficial de Streaming Ingestion la
+  # incluye en un statement propio ("ListStream"):
+  # https://docs.aws.amazon.com/redshift/latest/dg/materialized-view-streaming-ingestion-getting-started.html
+  #
+  # Solo lista nombres de streams; no otorga lectura de datos.
+  # La lectura (statement anterior) queda limitada al ARN del
+  # stream del proyecto, mas estricta que el ejemplo oficial
+  # (stream/* de la cuenta).
+  #
   # El comodin se limita exclusivamente a esta accion.
 
   statement {
@@ -116,40 +131,6 @@ data "aws_iam_policy_document" "redshift_access" {
     ]
 
     resources = ["*"]
-
-  }
-
-
-  # ----------------------------------------------------------
-  # GLUE DATA CATALOG - LECTURA DE METADATOS
-  # ----------------------------------------------------------
-
-  # Restringir los permisos al catalogo correspondiente,
-  # la base Lakehouse y sus tablas.
-  #
-  # No se conceden permisos de creacion, modificacion
-  # ni eliminacion de objetos del catalogo.
-
-  statement {
-
-    sid    = "GlueCatalogRead"
-    effect = "Allow"
-
-    actions = [
-      "glue:GetDatabase",
-      "glue:GetDatabases",
-      "glue:GetTable",
-      "glue:GetTables",
-      "glue:GetPartition",
-      "glue:GetPartitions",
-      "glue:BatchGetPartition"
-    ]
-
-    resources = [
-      local.glue_catalog_arn,
-      var.glue_database_arn,
-      local.glue_tables_arn
-    ]
 
   }
 

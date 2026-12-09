@@ -26,7 +26,17 @@ resource "aws_iam_group_policy" "flink_management" {
         Sid    = "CreateFlinkApplication"
         Effect = "Allow"
 
-        # CreateApplication requiere Resource = "*".
+        # CreateApplication no declara tipos de recurso en la
+        # Service Authorization Reference (Managed Service for
+        # Apache Flink V2): solo admite Resource = "*". Se acota
+        # con las condiciones de etiquetas que la accion admite
+        # (aws:RequestTag/${TagKey} y aws:TagKeys):
+        # https://docs.aws.amazon.com/service-authorization/latest/reference/list_kinesisanalyticsv2.html
+        #
+        # Las etiquetas exigidas coinciden con las que declara
+        # aws_kinesisanalyticsv2_application en modules/flink/main.tf
+        # (Name, Environment, Project y ManagedBy; sin default_tags
+        # en el provider).
         Action = [
           "kinesisanalytics:CreateApplication"
         ]
@@ -37,6 +47,9 @@ resource "aws_iam_group_policy" "flink_management" {
           StringEquals = {
             "aws:RequestTag/Project"     = "data-engineering"
             "aws:RequestTag/Environment" = var.environment
+          }
+          "ForAllValues:StringEquals" = {
+            "aws:TagKeys" = ["Name", "Environment", "Project", "ManagedBy"]
           }
         }
       },
@@ -148,8 +161,8 @@ resource "aws_iam_group_policy" "glue_deployer" {
         ]
 
         Resource = [
-          "arn:aws:glue:us-east-1:${data.aws_caller_identity.current.account_id}:catalog",
-          "arn:aws:glue:us-east-1:${data.aws_caller_identity.current.account_id}:database/lakehouse_db"
+          "arn:aws:glue:${var.aws_region}:${data.aws_caller_identity.current.account_id}:catalog",
+          "arn:aws:glue:${var.aws_region}:${data.aws_caller_identity.current.account_id}:database/lakehouse_db"
         ]
       },
       {
@@ -166,9 +179,9 @@ resource "aws_iam_group_policy" "glue_deployer" {
         ]
 
         Resource = [
-          "arn:aws:glue:us-east-1:${data.aws_caller_identity.current.account_id}:catalog",
-          "arn:aws:glue:us-east-1:${data.aws_caller_identity.current.account_id}:database/lakehouse_db",
-          "arn:aws:glue:us-east-1:${data.aws_caller_identity.current.account_id}:table/lakehouse_db/*"
+          "arn:aws:glue:${var.aws_region}:${data.aws_caller_identity.current.account_id}:catalog",
+          "arn:aws:glue:${var.aws_region}:${data.aws_caller_identity.current.account_id}:database/lakehouse_db",
+          "arn:aws:glue:${var.aws_region}:${data.aws_caller_identity.current.account_id}:table/lakehouse_db/*"
         ]
       }
     ]

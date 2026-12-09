@@ -22,6 +22,7 @@
         <iceberg.version>1.10.1</iceberg.version>
         <kinesis.version>5.1.0-1.20</kinesis.version>
         <postgresql.version>42.7.8</postgresql.version>
+        <kda.runtime.version>1.2.0</kda.runtime.version>
         <hadoop.version>3.3.6</hadoop.version>
         <junit.version>5.10.2</junit.version>
     </properties>
@@ -95,6 +96,15 @@
             <groupId>org.apache.iceberg</groupId>
             <artifactId>iceberg-aws-bundle</artifactId>
             <version>${iceberg.version}</version>
+        </dependency>
+
+        <!-- Propiedades de ejecucion de Managed Service for Apache Flink
+             (KinesisAnalyticsRuntime.getApplicationProperties); version
+             indicada por AWS para Flink 1.20. Solo se usa en modo AWS. -->
+        <dependency>
+            <groupId>com.amazonaws</groupId>
+            <artifactId>aws-kinesisanalytics-runtime</artifactId>
+            <version>${kda.runtime.version}</version>
         </dependency>
 
         <!-- Driver JDBC para el catalogo PostgreSQL -->

@@ -64,7 +64,12 @@ variable "redshift_admin_username" {
 # ============================================================
 
 variable "flink_artifact_path" {
-  description = "Ruta local del artefacto compilado de Apache Flink"
+  description = "Ruta local del JAR Java compilado de Apache Flink (flink-app/target/lakehouse-local.jar)"
   type        = string
   nullable    = false
+
+  validation {
+    condition     = endswith(lower(var.flink_artifact_path), ".jar")
+    error_message = "flink_artifact_path debe apuntar al JAR Java generado por Maven."
+  }
 }

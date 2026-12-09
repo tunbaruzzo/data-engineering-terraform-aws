@@ -1426,6 +1426,89 @@ vacío.
 - Pruebas hechas en LocalStack con un único TaskManager; los tiempos
   no se extrapolan a AWS.
 
+### Coherencia de la arquitectura AWS (1.4.C, 9 de diciembre de 2026)
+
+**Qué:** la definición Terraform de AWS quedó alineada con la
+aplicación Java real del Capstone y con mínimo privilegio. **Alcance:**
+validación estática (`terraform fmt -check`, `init -backend=false`,
+`validate`) y pruebas unitarias; **sin** plan, apply ni conexión a AWS.
+La compatibilidad con AWS no está comprobada en ejecución.
+
+**Un solo job, dos modos.** `LakehouseJob` comparte toda la lógica de
+negocio (contrato, deduplicación, ventanas, UID, métricas y
+cuarentenas). `RuntimeConfig` solo decide el catálogo, el
+almacenamiento y la fuente de configuración, y rechaza las señales del
+otro modo antes de conectarse:
+
+| | LOCAL (laboratorio) | AWS (Managed Service for Apache Flink) |
+|---|---|---|
+| Activación | Un argumento: ARN del stream | Sin argumentos; `LakehouseConfig.runtime.mode = aws` |
+| Configuración | Variables de entorno (Compose) | `KinesisAnalyticsRuntime.getApplicationProperties()`: grupos `LakehouseConfig`, `InputStream0` y `JobSettings` |
+| Catálogo | JDBC (PostgreSQL; driver `provided` en la imagen) | AWS Glue (`GlueCatalog`); no necesita el driver JDBC |
+| Almacenamiento | S3 de LocalStack, endpoint `http://localstack:4566`, credenciales `test` | Amazon S3 (`S3FileIO`), región parametrizada, rol de ejecución, sin endpoints |
+| Paralelismo y checkpoints | Por código (`FLINK_*`) | Por el servicio (`parallelism_configuration`, `checkpoint_configuration` de 60 s y snapshots) |
+| Rechazos | Endpoint distinto del interno, catálogo distinto de `jdbc`, entorno incompleto | Variables del laboratorio presentes, claves `endpoint`/credenciales/JDBC, valores `localhost`/`localstack`/`http://`, ARN de la cuenta de LocalStack, región inconsistente, catálogo distinto de `glue`, intervalo de checkpoints por propiedad |
+
+El artefacto AWS es el mismo uber JAR de Maven
+(`flink-app/target/lakehouse-local.jar`): `environments/dev/flink_artifact.tf`
+lo publica como `artifacts/flink/lakehouse-capstone.jar` (`source_hash`
+y `object_version` del bucket versionado), con validación de extensión
+`.jar`. El módulo activo ya no declara opciones PyFlink; el artefacto
+PyFlink de las preentregas se conserva como histórico. Runtime
+`FLINK-1_20`; biblioteca `aws-kinesisanalytics-runtime` 1.2.0 (versión
+indicada por AWS para Flink 1.20). La tabla `transaction_metrics` la
+declara Terraform en Glue (`s3://<bucket>/lakehouse/transaction_metrics/`);
+`late_events` e `invalid_events` las crea el job en
+`s3://<bucket>/lakehouse/<tabla>/`, con los permisos `glue:CreateTable`
+y S3 `lakehouse/*` del rol de Flink.
+
+**Mínimo privilegio (F06-01).** Se retiró la lectura de Glue del rol de
+Redshift: ningún SQL de Redshift la usaba (la consulta del Lakehouse en
+AWS corresponde a Athena). Los permisos de despliegue de Glue usan
+`var.aws_region`. Comodines `Resource = "*"` que se conservan, todos sin
+tipo de recurso en la Service Authorization Reference:
+
+| Acción | Archivo | Condición | Justificación |
+|---|---|---|---|
+| `kinesis:ListStreams` | `modules/redshift/iam.tf` | — | Sin tipo de recurso; incluida en la política oficial de Streaming Ingestion; solo lista nombres. La lectura de datos queda limitada al ARN del stream |
+| `kinesisanalytics:CreateApplication` | `environments/dev/flink_management_iam.tf` | `aws:RequestTag` (Project, Environment) y `aws:TagKeys` (las 4 etiquetas del módulo) | Sin tipo de recurso; admite solo condiciones de etiquetas |
+| `kinesisanalytics:ListApplications` | `environments/dev/flink_management_iam.tf` | — | Sin tipo de recurso (listado) |
+| `athena:ListWorkGroups`, `athena:ListDataCatalogs` | `environments/dev/athena_query_iam.tf` | — | Sin tipo de recurso (listados de consola) |
+| `ce:GetCostAndUsage` | `environments/dev/flink_management_iam.tf` | — | Admite `billingview`; se mantiene `*` en una política de consulta de costos del grupo humano, sin acceso a datos |
+
+Redshift Serverless usa dos subredes privadas en dos zonas de
+disponibilidad con Enhanced VPC Routing deshabilitado: es lo que exige
+la [documentación vigente](https://docs.aws.amazon.com/redshift/latest/mgmt/serverless-usage-considerations.html)
+sin EVR (tres subredes en tres zonas solo con EVR), con al menos tres
+direcciones IP libres por subred. No se agrega una tercera subred. El
+rol de procesamiento del módulo `identity` es histórico: el job actual
+usa el rol propio del módulo `flink`.
+
+**SPLIT en la conciliación.** `reconcile_batch` informa `SPLIT` (salida
+3) cuando las ramas coinciden pero `transaction_metrics` tiene más de
+una fila para la misma ventana y tipo (agregado parcial). Así se
+detecta, sin eliminarlo, el riesgo residual del watermark: no forma
+parte del checkpoint y, hasta que vuelve a avanzar tras una
+restauración, un evento de una ventana ya emitida genera otra fila.
+`MISMATCH` tiene precedencia; el detalle conserva la cantidad de filas.
+
+**Replay endurecido.** `scripts/verify_idempotent_replay.py` localiza el
+registro del checkpoint con `AT_SEQUENCE_NUMBER`, trata explícitamente
+un checkpoint rechazado, exige el consumidor detenido (toma su mismo
+candado `pg_try_advisory_lock`), respalda los checkpoints en
+`--backup-dir` (fuera del repositorio) y solo aprueba si valida ambos
+shards.
+
+Validación (sin AWS real):
+
+```powershell
+$env:TF_DATA_DIR = "$env:TEMP\tf-dev-validate"   # directorio aislado
+terraform -chdir=terraform/environments/dev init -backend=false -input=false
+terraform -chdir=terraform/environments/dev validate
+mvn -f flink-app/pom.xml package                  # 33 pruebas JUnit
+.venv\Scripts\python.exe -B -m pytest -q tests     # 106 aprobadas, 9 omitidas
+```
+
 ### Estado vigente del Capstone
 
 La tabla de la sección "Estado de implementación" refleja el
@@ -1450,6 +1533,8 @@ registro. El estado vigente es el siguiente:
 | Conciliación híbrida DuckDB | ✅ `app/reconcile_batch.py` + `sql/validation/reconcile_batch.sql`: 19 pruebas (OK y MISMATCH); en gen4, 5 grupos OK contra ambas ramas y el esperado, con `duckdb_app` en READ_ONLY (13/13 pruebas de permisos). Frescura (migración 002) y promedios ponderados incorporados: 25 pruebas; acumulado de `lote-01` + `lote-02` con 8 grupos OK |
 | Recuperación de Flink | ✅ Automática (falla del TaskManager, mismo JobID, `chk-66`) y manual (cancelación y Submit con `-RestoreFromCheckpoint`, `chk-71`, job `82d67a56…`) en gen4, sin pérdida ni duplicación |
 | Recuperación e idempotencia del consumidor | ✅ SIGKILL con reanudación desde checkpoint y replay desde `TRIM_HORIZON` de un shard sin filas nuevas; duplicado entre lotes descartado en ambas ramas |
+| Coherencia AWS (Managed Flink, IAM, Redshift) | 🔄 Validación estática y unitaria (1.4.C): job Java con modo AWS (Glue, S3, propiedades de runtime), artefacto JAR, comodines justificados y `GlueCatalogRead` retirado de Redshift; `terraform validate` OK. Sin ejecución en AWS |
+| Conciliación SPLIT y replay endurecido | ✅ Probados sin red (26 y 15 pruebas); no se ejecutaron sobre gen4 |
 
 ## Estado de implementación
 
