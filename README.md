@@ -1667,7 +1667,8 @@ versionada `-ApplyTool tflocal` incorpora esa lógica y agrega la
 comprobación del hash del plan. Se validó sin infraestructura, con
 el parser de PowerShell 5.1 y 19 controles estructurales que detectan
 mutaciones en sus controles; todavía no se ejecutó contra un
-laboratorio.
+laboratorio. Actualización: ejecutada con éxito en la prueba
+complementaria gen6, descrita más abajo.
 
 **5. Imágenes, servicios y job.**
 
@@ -1753,6 +1754,50 @@ Salidas de `verify_bronze.py`: 0 `OK`, 1 diferencias, 2 error. Ni
 `independent_expected.py` ni `verify_bronze.py` sobrescriben archivos
 existentes.
 
+**8. Apagado seguro.**
+
+LocalStack corre con `PERSISTENCE=0` y Flink no tiene HA. Al detener
+el laboratorio se pierden los recursos emulados (stream, Firehose,
+Bronze, warehouse Iceberg en S3) y el historial REST de los jobs.
+Se conservan los volúmenes de PostgreSQL y de checkpoints, pero no
+son reutilizables sin LocalStack: un laboratorio detenido **no se
+reinicia** para seguir trabajando; se reconstruye con un proyecto
+nuevo. Por eso, primero se resguarda y después se detiene.
+
+1. **Confirmar que no hay operaciones críticas:**
+   - ninguna publicación en curso;
+   - Terraform y Maven sin ejecutar;
+   - sin intenciones de submit pendientes en `flink-submits\`;
+   - el job sin checkpoints en curso (`/jobs/<id>/checkpoints`,
+     `counts.in_progress` = 0);
+   - el consumidor con `millis_behind_latest` 0 en ambos shards
+     (`docker logs <ingest-consumer>`).
+2. **Resguardar fuera de Docker:**
+   - manifiestos, `expected.txt`, registros de publicación y los JSON
+     de `verify_bronze.py` y `reconcile_batch.py` (ya quedan en
+     `%LOCALAPPDATA%\DataEngineering\capstone-runs\`);
+   - el estado del job y de sus checkpoints desde la API REST, y la
+     lista de checkpoints del volumen;
+   - los estados Terraform y planes, que los scripts ya guardan en
+     el directorio privado de ejecución.
+3. **Detener en orden** con `stop`. Nunca `down -v`, `rm -v` ni
+   `destroy`.
+
+```powershell
+. .\scripts\Initialize-CapstoneSession.ps1 -ProjectName <proyecto> -LocalStackPort <ls> -PostgresHostPort <pg> -FlinkUiPort <ui>
+docker compose --profile pipeline stop ingest-consumer mv-refresh   # SIGTERM: cierre ordenado del consumidor
+docker compose stop -t 30 taskmanager jobmanager                   # el job queda suspendido; checkpoints retenidos en el volumen
+docker compose stop postgres
+docker compose stop localstack                                      # con PERSISTENCE=0, sus recursos se pierden aquí
+```
+
+**Detener antes de cerrar Docker Desktop.** Si Docker se cierra con
+el laboratorio en marcha, al volver a abrirlo el daemon reinicia por
+su cuenta los servicios con `restart: on-failure` (`ingest-consumer`
+y `mv-refresh`). Como sus dependencias no se reinician, no pueden
+escribir datos, pero quedan reintentando sin utilidad. Un `stop`
+explícito evita ese reinicio.
+
 **Pruebas sin red.** `tests/test_reproducibility_tools.py` (17
 pruebas) regenera los tres lotes de la corrida 1.7 y el duplicado, y
 comprueba sus huellas. Cubre:
@@ -1789,6 +1834,64 @@ Se usó Terraform 1.16.5 con el proveedor AWS 6.68.0. El código de
 `terraform/` es idéntico al de la corrida 1.7 (`52119e0`). La
 validación se hizo después de esa corrida, no durante ella, y es
 estática: no constituye un despliegue ni una prueba en AWS.
+
+### Prueba complementaria de reproducibilidad gen6 (10 de diciembre de 2026)
+
+**Qué es y qué no es.** Una prueba de humo de los procedimientos
+versionados en `523556b`, ejecutada como lo haría un evaluador: clon
+nuevo desde GitHub, `.venv`, `.env` e imágenes propios, siguiendo la
+sección anterior. Sus objetivos fueron comprobar tres cosas:
+
+- `-ApplyTool tflocal`;
+- los auxiliares de reproducibilidad;
+- el procedimiento de apagado.
+
+No reemplaza la corrida definitiva: gen5b sigue siendo la validación
+funcional y la fuente de las capturas obligatorias 06a–06d. Tampoco
+repite la recuperación ni el replay, ya demostrados en gen5b. Es
+independiente de la validación estática de Terraform AWS.
+
+Laboratorio: `data-engineering-capstone-gen6`, con LocalStack 4573,
+PostgreSQL 5438 y Flink UI 8086 (puertos verificados libres).
+
+| Etapa | Resultado |
+|---|---|
+| Entorno | `pip install -r requirements-dev.txt` código 0; pytest 128 aprobadas / 16 omitidas; Maven 34/34 |
+| Bootstrap | 4/4, plan `0B081D11…4325`, 105 endpoints auditados, todos locales |
+| `Deploy … -ApplyTool tflocal` | Plan auditado 25 creaciones, 0 modificaciones y 0 eliminaciones (`A283D8FF…99E2`). Invocación literal `tflocal apply … modular.tfplan`: código 0, 25 agregados, cuenta ficticia `000000000000`. El plan conserva su SHA256 tras el apply; override retirado; backend íntegro; idempotencia 0 cambios. API: bucket `lakehouse` y del backend, stream 2 shards ACTIVE 24 h, Firehose `bronze/ingesta/` |
+| Servicios y job | Imágenes construidas desde el clon; Submit Plan 14 controles y Submit con un job único RUNNING; perfil `pipeline` healthy; checkpoints completados sin fallos ni excepciones |
+| Lote de humo | 6 válidos, 2 avances, 1 JSON truncado (huella `2db20ef5…fbfd1`) y 1 duplicado exacto generado con `publish_manifest.py duplicate` (`b1387996…5d10`). Rechazos comprobados antes de la red: huella incorrecta y falta de confirmación. Watermark verificado en `13:31:04.999Z` antes de `late_invalid` |
+| Bronze (`verify_bronze.py`) | `OK`: 10/10 registros por contenido y multiplicidad en 6 objetos, incluidos el JSON truncado y el duplicado; 1712 bytes = esperado; sin ambigüedades |
+| PostgreSQL | 8 filas únicas (6 válidos y 2 avances; el duplicado no se inserta), 1 rechazado (JSON truncado), checkpoints en ambos shards, `millis_behind_latest` 0 |
+| Conciliación (`reconcile_batch.py` contra `independent_expected.py`) | Ventana cerrada 13:30: PURCHASE 4 / 9419.15 y REFUND 2 / 3055.21. 2 grupos OK, diferencia 0 / 0.00; frescura OK, lectura estable; avances excluidos fuera del universo |
+| Apagado | Resguardo previo y `stop` ordenado de los 6 servicios; volúmenes conservados (`chk-4` en el volumen de checkpoints) |
+
+**Observaciones.**
+
+- Todos los pasos del README funcionaron tal como están escritos.
+  `Start-CapstoneBootstrap.ps1` inicializa la sesión por sí mismo.
+  Con `$ErrorActionPreference = 'Stop'`, que deja la sesión cargada
+  con punto, Compose funciona sin redirecciones.
+- Con el plazo por defecto de `stop` (10 s), el JobManager y
+  LocalStack terminaron con código 137 (SIGKILL). Por eso el paso 8
+  indica `-t 30` para Flink; ese plazo no se ejercitó en gen6.
+- En PowerShell 5.1, `Start-Transcript` no registra la salida de
+  comandos nativos. La salida completa del deploy se conservó por
+  separado.
+- `.env.example` usa `CHANGE_ME` como marcador de
+  `DUCKDB_DB_PASSWORD` (los demás usan `REEMPLAZAR…`). Se completa
+  igual, como todas las `*_PASSWORD`.
+
+**Evidencias.** Fuera del repositorio, en
+`%LOCALAPPDATA%\DataEngineering\capstone-runs\gen6-evidence\`:
+
+- `01b_deploy_applytool_tflocal_salida_completa.txt`;
+- `10_verify_bronze.json` y `11_reconcile_gen6.json`;
+- estado previo al apagado: archivos 20 a 22;
+- registros de sesión y apagado: archivos 00 a 05 y 23.
+
+Lote en `batches\gen6-humo\`; estados Terraform y registros de submit
+en `data-engineering-capstone-gen6\`. Las métricas son del emulador.
 
 ### Estado vigente del Capstone
 
