@@ -1527,6 +1527,40 @@ mvn -f flink-app/pom.xml package                  # 33 pruebas JUnit
 .venv\Scripts\python.exe -B -m pytest -q tests     # 106 aprobadas, 9 omitidas
 ```
 
+### Corrida definitiva 1.7 desde clon limpio (gen5b, 9–10 de diciembre de 2026)
+
+**Qué se hizo.** Auditoría integral desde un clon independiente de
+GitHub (`ae1ab8d`, actualizado a `918a55b` y `52119e0` con
+`pull --ff-only` tras dos correcciones publicadas durante la corrida),
+con `.env`, `.venv`, JAR e imágenes propios, en la generación nueva
+`data-engineering-capstone-gen5b` (LocalStack 4572, PostgreSQL 5437,
+Flink UI 8085).
+
+| Etapa | Resultado |
+|---|---|
+| Infraestructura | Bootstrap 4/4; modular 25/25 con `tflocal apply` literal del plan auditado; idempotencia 0 cambios |
+| Compilación y job | Maven 34/34 en el clon; Submit controlado, job único RUNNING |
+| Integración | 3 lotes por fases (91 registros: duplicados, fuera de orden, avances, tardíos e inválidos); PostgreSQL 77 + 7 rechazados; Iceberg 70 agregados + 5 tardíos + 7 inválidos |
+| Bronze | 91/91 registros por contenido y multiplicidad en 19 objetos; 0 faltantes, 0 sobrantes, sin duplicaciones de entrega |
+| Recuperación Flink | Automática (falla del TaskManager, `chk-8`, mismo JobID, ventana abierta completa, duplicado posterior descartado) y manual (`chk-11`, `no_claim`); tras restaurar, avance verificado antes de los tardíos |
+| Replay del consumidor | Ambos shards, 0 filas nuevas, checkpoints sin cambios (con la conexión de auditoría de solo lectura de `52119e0`) |
+| Observabilidad | `millis_behind_latest` 0; Kinesis→PostgreSQL p50 ≈ 440 ms, p95 < 0,9 s; publicación→commit Iceberg 16–56 s (checkpoint de 60 s); frescura de la MV OK |
+| Conciliación DuckDB | 12 grupos OK (conteos, importes y promedios), diferencia 0 / 0.00; negativos MISMATCH detectados (ventana abierta y lote omitido); SPLIT cubierto por pruebas |
+
+Las tres evidencias obligatorias (`06a`–`06d`: Flink UI con checkpoints,
+PostgreSQL con `arrival_timestamp` y lag, DuckDB sobre Iceberg con
+conciliación) provienen de esta misma ejecución; sus SHA256 y la
+trazabilidad completa figuran en `CHECKLIST_FINAL.md`.
+
+**Limitaciones y pendientes de reproducibilidad.** La variante que
+ejecuta `tflocal apply` literal, el cálculo independiente de esperados,
+el publicador del duplicado y las verificaciones de Bronze se usaron
+fuera del repositorio: deben versionarse o documentarse con un
+procedimiento equivalente antes de la entrega. También faltan en este
+README los pasos de `.venv`/requirements (incluido `pytest`), el `.env`
+por laboratorio y la operación de Compose en PowerShell 5.1. Las
+métricas son del emulador y no se extrapolan a AWS.
+
 ### Estado vigente del Capstone
 
 La tabla de la sección "Estado de implementación" refleja el
@@ -1553,6 +1587,8 @@ registro. El estado vigente es el siguiente:
 | Recuperación e idempotencia del consumidor | ✅ SIGKILL con reanudación desde checkpoint y replay desde `TRIM_HORIZON` de un shard sin filas nuevas; duplicado entre lotes descartado en ambas ramas |
 | Coherencia AWS (Managed Flink, IAM, Redshift) | 🔄 Validación estática y unitaria (1.4.C): job Java con modo AWS (Glue, S3, propiedades de runtime), artefacto JAR, comodines justificados y `GlueCatalogRead` retirado de Redshift; `terraform validate` OK. Sin ejecución en AWS |
 | Conciliación SPLIT y replay endurecido | ✅ Probados sin red (26 y 15 pruebas); no se ejecutaron sobre gen4 |
+| Corrida definitiva 1.7 (gen5b, clon limpio) | ✅ Infraestructura con `tflocal apply` literal, integración de 91 registros, Bronze completo, recuperación automática y manual de Flink, replay del consumidor, observabilidad y conciliación de 12 grupos OK; tres evidencias obligatorias obtenidas. Pendiente: versionar los auxiliares usados fuera del repositorio |
+| Replay con conexión de auditoría | ✅ `52119e0`: conteos con conexión separada de solo lectura (sin GRANT nuevos); 20 unitarias + 7 de integración en PostgreSQL efímero; ejecutado en gen5b |
 
 ## Estado de implementación
 
