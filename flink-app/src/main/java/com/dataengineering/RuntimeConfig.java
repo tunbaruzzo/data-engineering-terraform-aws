@@ -176,7 +176,7 @@ public final class RuntimeConfig implements Serializable {
         b.manageCheckpointing = true;
         b.requireExistingNamespace = false;
         b.sourceName = "Kinesis LocalStack";
-        b.jobName = "Capstone - Local Iceberg Lakehouse";
+        b.jobName = LakehouseJob.LOCAL_JOB_NAME;
         b.settings = JobSettings.from(env);
 
         b.catalog.put("uri", required(env, "FLINK_CATALOG_JDBC_URL"));

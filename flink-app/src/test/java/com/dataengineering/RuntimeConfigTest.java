@@ -69,6 +69,18 @@ class RuntimeConfigTest {
     }
 
     @Test
+    void localJobNameIsDeclaredLiterallyInLakehouseJob() throws Exception {
+        // Regresion 1.7: el Submit busca el literal en LakehouseJob.java.
+        String source = new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(
+                "src", "main", "java", "com", "dataengineering", "LakehouseJob.java")),
+                java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(source.contains("\"Capstone - Local Iceberg Lakehouse\""));
+        assertEquals("Capstone - Local Iceberg Lakehouse", LakehouseJob.LOCAL_JOB_NAME);
+        assertEquals(LakehouseJob.LOCAL_JOB_NAME,
+                RuntimeConfig.forLocal(localEnv(), new String[] {LOCAL_ARN}).jobName);
+    }
+
+    @Test
     void localModeLogSummaryHasNoSecrets() {
         String summary = RuntimeConfig.forLocal(localEnv(), new String[] {LOCAL_ARN}).toString();
         assertFalse(summary.contains("clave-de-prueba"));

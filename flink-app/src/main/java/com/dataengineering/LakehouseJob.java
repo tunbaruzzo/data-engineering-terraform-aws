@@ -67,6 +67,10 @@ public class LakehouseJob {
 
     private static final Logger LOG = LoggerFactory.getLogger(LakehouseJob.class);
 
+    // Nombre del job en modo LOCAL. scripts/Submit-CapstoneFlinkJob.ps1 lo
+    // busca literalmente en este archivo para detectar el job activo.
+    public static final String LOCAL_JOB_NAME = "Capstone - Local Iceberg Lakehouse";
+
     // ========================================================
     // CONFIGURACION DE EJECUCION (LOCAL O AWS)
     // ========================================================
