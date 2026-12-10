@@ -1,5 +1,28 @@
 # Data Engineering — Infraestructura, streaming y Lakehouse
 
+> Este documento conserva las arquitecturas, procedimientos, resultados y evidencias correspondientes a las seis preentregas del curso de Data Engineering.
+>
+> Las rutas, versiones y comandos reflejan la estructura del repositorio utilizada en cada etapa. Algunos componentes fueron reorganizados o reemplazados durante el proyecto final.
+>
+> Para reproducir la implementación vigente, consultar el [README del Capstone](README.md).
+>
+> Los procedimientos históricos que utilizan servicios reales de AWS se conservan con fines documentales y no deben ejecutarse como parte del laboratorio local del proyecto final.
+
+**Rutas reorganizadas durante el proyecto final.** Los comandos de este documento conservan las rutas originales; su ubicación actual es:
+
+| Ruta en las pre-entregas | Ubicación actual |
+|---|---|
+| `bootstrap/`, `environments/`, `modules/` | `terraform/bootstrap/`, `terraform/environments/`, `terraform/modules/` |
+| `app/pom.xml`, `app/src/` (job Java) | `flink-app/` |
+| `flink/` (PyFlink), `k8s/`, `spark/`, `infra/` | `legacy/flink/`, `legacy/k8s/`, `legacy/spark/`, `legacy/infra/` |
+| `scripts/producer_kinesis.py`, `producer/producer.py` | `legacy/scripts/`, `legacy/producer/` |
+| `scripts/producer_local_test.py` (luego `producer/producer_local_test.py`), `app/producer_local.py` (luego `tests/tools/producer_lakehouse_fixed_shard.py`) | `legacy/producer/producer_local_test.py`, `legacy/tools/producer_lakehouse_fixed_shard.py` (reemplazados por `producer/capstone_producer.py`) |
+| `app/query_iceberg.py`, `app/query_integrated.py` | `legacy/app/` (reemplazados por `app/reconcile_batch.py`) |
+| `scripts/consumer_kinesis_postgres.py` | `ingest-consumer/consumer_kinesis_postgres.py`, convertido en servicio continuo |
+| `scripts/producer_flink.py` (luego `producer/producer_flink.py`) | `producer/producer_flink.py`; su publicación en AWS real está deshabilitada y solo conserva la generación y validación de eventos |
+
+En los nombres de buckets de AWS, el identificador de cuenta se reemplazó por el marcador `<ID_CUENTA_AWS>`. Las capturas de `evidencias/` se conservan sin modificar.
+
 Proyecto de Data Engineering desarrollado progresivamente mediante **Terraform (Infrastructure as Code)** sobre AWS y laboratorios locales con Kubernetes y Docker Compose. Incluye infraestructura base, ingesta de eventos hacia **S3 Bronze**, procesamiento streaming con **Apache Flink** y una capa analítica **Lakehouse con Apache Iceberg, S3, JdbcCatalog sobre PostgreSQL y AWS Glue Data Catalog**. La Pre-entrega 06 incorpora una rama de ingesta directa a PostgreSQL, analítica mediante vistas materializadas, integración de ambas ramas con DuckDB y una definición Terraform de Redshift Serverless validada estáticamente. Cada pre-entrega describe su alcance, validación y limitaciones.
 
 | Parámetro | Valor |
@@ -194,7 +217,7 @@ Este es un **comando de referencia**, no una prueba adicional incluida en el con
 La entrega de los registros fue verificada mediante:
 
 ```powershell
-aws s3 ls s3://data-engineering-dev-047719648001/bronze/ingesta/ --recursive --region us-east-1
+aws s3 ls s3://data-engineering-dev-<ID_CUENTA_AWS>/bronze/ingesta/ --recursive --region us-east-1
 ```
 
 **Resultado:** Firehose generó **2 objetos** bajo `bronze/ingesta/year=2026/month=10/day=16/`, con tamaños de **9.186** y **10.383 bytes**.
@@ -1264,7 +1287,7 @@ flowchart TD
 | Catálogo | Glue Catalog, integrado con Iceberg y S3 |
 | Consulta SQL | Amazon Athena, catálogo `AwsDataCatalog`, base `lakehouse_db`, workgroup `primary` |
 | Permisos de consulta | `environments/dev/athena_query_iam.tf`: política IAM administrada y asociación al grupo `data-engineering-lab` |
-| Resultados de Athena | `s3://data-engineering-dev-047719648001/athena-results/pre05/` |
+| Resultados de Athena | `s3://data-engineering-dev-<ID_CUENTA_AWS>/athena-results/pre05/` |
 | Dependencias del JAR | Iceberg 1.10.1, Hadoop 3.3.6, conector Kinesis `5.0.0-1.20`; compilación Java 11 |
 | Empaquetado | `flink/pom.xml` → `flink/target/pyflink-dependencies.jar`; `flink/build_package.py` → `flink/application-pre05.zip` |
 | Publicación del artefacto | `environments/dev/flink_artifact.tf` → S3 `artifacts/flink/application.zip` |
@@ -1448,7 +1471,7 @@ ORDER BY window_start, event_type
 LIMIT 10;
 ```
 
-El editor de Athena utilizó `s3://data-engineering-dev-047719648001/athena-results/pre05/` como ubicación de resultados. Los permisos se incorporaron mediante Terraform en `environments/dev/athena_query_iam.tf`, usando una **política IAM administrada** asociada al grupo `data-engineering-lab`: el intento inicial de crear una política *inline* adicional había superado el límite total de 5.120 caracteres de políticas inline del grupo. La solución final creó **2 recursos (política y asociación)** sin modificar ni eliminar otros recursos.
+El editor de Athena utilizó `s3://data-engineering-dev-<ID_CUENTA_AWS>/athena-results/pre05/` como ubicación de resultados. Los permisos se incorporaron mediante Terraform en `environments/dev/athena_query_iam.tf`, usando una **política IAM administrada** asociada al grupo `data-engineering-lab`: el intento inicial de crear una política *inline* adicional había superado el límite total de 5.120 caracteres de políticas inline del grupo. La solución final creó **2 recursos (política y asociación)** sin modificar ni eliminar otros recursos.
 
 ##### 10. Reconstrucción del ZIP desde un clon limpio
 
