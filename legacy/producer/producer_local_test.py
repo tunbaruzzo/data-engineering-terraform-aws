@@ -4,22 +4,31 @@
 # PRODUCTOR DE PRUEBA PARA KINESIS LOCALSTACK
 # ============================================================
 
+# HISTORICO (trasladado desde producer/ en el Capstone): guarda
+# fija del perfil 4566 y del stream de la Pre-entrega 06.
+# Reemplazado por producer/capstone_producer.py (puerto por
+# laboratorio, ambos shards, manifiesto con huella).
+
 import json
 import os
+import sys
 from pathlib import Path
 
 import boto3
 from dotenv import load_dotenv
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
 # Reutilizar generacion y validacion existentes.
-from producer_flink import generate_event, validate_event
+sys.path.insert(0, str(PROJECT_ROOT / "producer"))
+
+from producer_flink import generate_event, validate_event  # noqa: E402
 
 
 # ============================================================
 # 1. CONFIGURACION LOCAL
 # ============================================================
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(PROJECT_ROOT / ".env")
 
 ENDPOINT = os.getenv("KINESIS_ENDPOINT_URL")

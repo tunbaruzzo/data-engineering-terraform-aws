@@ -110,8 +110,15 @@ requerir el despliegue de recursos reales.
   aplicación de procesamiento streaming.
 - `ingest-consumer/consumer_kinesis_postgres.py`:
   consumidor Kinesis hacia PostgreSQL.
-- `app/query_iceberg.py`: consulta de datos históricos.
-- `app/query_integrated.py`: consulta analítica integrada.
+- `producer/capstone_producer.py`: productor del Capstone
+  (solo LocalStack, puerto por laboratorio, manifiesto con huella).
+- `app/reconcile_batch.py`: conciliación DuckDB entre PostgreSQL
+  e Iceberg, parametrizada por laboratorio.
+- Las consultas `query_iceberg.py` y `query_integrated.py`, el
+  productor `producer_local_test.py` y el productor de shard fijo
+  de la Pre-entrega 05 se trasladaron a `legacy/` (endpoint 4566
+  y puertos fijos); sus reemplazos vigentes son los dos archivos
+  anteriores (`--partition-key fixed` para concentrar en un shard).
 - `CHECKLIST_FINAL.md`: seguimiento de criterios de aceptación,
   controles técnicos y evidencias.
 

@@ -3,6 +3,12 @@
 # PRE-ENTREGA 06 - DATA ENGINEERING
 # CONSULTA INTEGRADA POSTGRESQL + ICEBERG MEDIANTE DUCKDB
 # ============================================================
+#
+# HISTORICO (trasladado a legacy/ en el Capstone): endpoint S3
+# 4566 y puerto PostgreSQL 5433 fijos de la Pre-entrega 06.
+# Reemplazado por app/reconcile_batch.py, parametrizado por
+# laboratorio (varios manifiestos, frescura y estado SPLIT).
+# Se conserva para la trazabilidad de la Pre-entrega 06.
 
 import os
 import sys
@@ -19,7 +25,7 @@ from psycopg.conninfo import make_conninfo
 # 1. CONFIGURACION
 # ============================================================
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 load_dotenv(PROJECT_ROOT / ".env")
 

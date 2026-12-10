@@ -2,6 +2,12 @@
 # PRODUCTOR DE EVENTOS - PRE-ENTREGA 05
 # PRUEBA CONTROLADA DEL PIPELINE LAKEHOUSE LOCAL
 # ============================================================
+#
+# HISTORICO (trasladado desde tests/tools/ en el Capstone):
+# publica al ejecutarse, con endpoint 4566 fijo y sin validar
+# eventos. Reemplazado por producer/capstone_producer.py con
+# --partition-key fixed (concentracion en un shard, laboratorio
+# verificado y confirmacion explicita). No ejecutar.
 
 import json
 import uuid

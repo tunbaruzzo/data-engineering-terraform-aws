@@ -2,6 +2,12 @@
 # CONSULTA APACHE ICEBERG CON DUCKDB
 # PRE-ENTREGA 05 - DATA ENGINEERING
 # ============================================================
+#
+# HISTORICO (trasladado a legacy/ en el Capstone): endpoint S3
+# fijo del perfil 4566 de la Pre-entrega 05. Reemplazado por
+# app/reconcile_batch.py (--s3-endpoint y --pg-port por
+# laboratorio). Se conserva para la trazabilidad de la
+# Pre-entrega 05; ejecutar desde la raiz: python legacy/app/...
 
 import sys
 from pathlib import Path
@@ -59,7 +65,7 @@ print("Metadata:", metadata_location)
 print("\nResultados de la consulta:\n")
 
 con.sql(
-    (Path(__file__).resolve().parents[1]
+    (Path(__file__).resolve().parents[2]
      / "sql" / "validation" / "iceberg_metrics.sql")
     .read_text(encoding="utf-8"),
     params=[metadata_location]

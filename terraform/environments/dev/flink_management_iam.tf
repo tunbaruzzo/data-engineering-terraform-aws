@@ -122,6 +122,16 @@ resource "aws_iam_group_policy" "billing_readonly" {
         Sid    = "ReadCostExplorer"
         Effect = "Allow"
 
+        # A diferencia de los listados, GetCostAndUsage (nivel Read)
+        # admite opcionalmente el tipo de recurso billingview y la
+        # condicion aws:ResourceTag/${TagKey}:
+        # https://docs.aws.amazon.com/service-authorization/latest/reference/list_awscostexplorerservice.html
+        # Se mantiene "*" porque la documentacion no publica un ARN
+        # literal de la vista de facturacion PRIMARY (se obtiene con
+        # ListBillingViews en la cuenta real). Otorga lectura de datos
+        # de costos a usuarios humanos del grupo, no acceso a recursos
+        # del pipeline. Mejora pendiente en AWS real: acotar al ARN de
+        # la vista PRIMARY obtenido de la cuenta.
         Action = [
           "ce:GetCostAndUsage"
         ]

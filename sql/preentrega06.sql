@@ -529,7 +529,9 @@ COMMIT;
 -- DOCUMENTACION: NO EJECUTAR EN POSTGRESQL.
 -- Este apendice esta completamente comentado para preservar
 -- la inicializacion automatica de PostgreSQL mediante Docker.
--- Fuente: app/query_integrated.py (motor DuckDB).
+-- Fuente: legacy/app/query_integrated.py (motor DuckDB; historico
+-- de la Pre-entrega 06, con puerto 5433 y endpoint 4566 fijos).
+-- Vigente en el Capstone: app/reconcile_batch.py, parametrizado.
 -- El script carga postgres, httpfs e iceberg, fija UTC y
 -- realiza ATTACH AS pg (TYPE postgres, READ_ONLY) con las
 -- credenciales de duckdb_app tomadas de .env.

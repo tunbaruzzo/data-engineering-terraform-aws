@@ -4,27 +4,31 @@
 # PRE-ENTREGA 04 - DATA ENGINEERING
 # ============================================================
 
-import boto3
-import json
 import random
-import time
 import uuid
 
 from datetime import datetime, timezone
-from botocore.exceptions import ClientError
 
 
 # ============================================================
-# CONFIGURACION
+# ESTADO HISTORICO
 # ============================================================
+#
+# Este modulo se conserva solo por generate_event y
+# validate_event, reutilizados por
+# scripts/verify_failure_recovery.py, por el historico
+# legacy/producer/producer_local_test.py y por sus pruebas.
+#
+# La publicacion original de la Pre-entrega 04 enviaba a un
+# stream de AWS real con perfil, region y stream fijos. Se
+# retiro para impedir envios accidentales: el productor
+# vigente es producer/capstone_producer.py (solo LocalStack,
+# laboratorio verificado y confirmacion explicita).
 
-AWS_REGION = "us-east-1"
-AWS_PROFILE = "flink-dev"
-
-STREAM_NAME = "data-engineering-dev-ingestion"
-
-TOTAL_EVENTS = 90
-INTERVAL_SECONDS = 2
+PUBLICATION_DISABLED_MESSAGE = (
+    "producer_flink.py es historico y no publica eventos. "
+    "Usar producer/capstone_producer.py publish (solo LocalStack)."
+)
 
 # ============================================================
 # GENERACION DE TRANSACCIONES
@@ -131,57 +135,9 @@ def validate_event(event):
 
 def main():
 
-    # Crear la conexion AWS solo al ejecutar el productor.
-    session = boto3.Session(
-        profile_name=AWS_PROFILE,
-        region_name=AWS_REGION
-    )
-
-    kinesis = session.client("kinesis")
-    print("INICIANDO PRODUCTOR PARA FLINK")
-    print(f"Stream: {STREAM_NAME}")
-    print(f"Eventos: {TOTAL_EVENTS}")
-    print(f"Intervalo: {INTERVAL_SECONDS} segundos")
-    print("-" * 55)
-
-    successful = 0
-
-    for i in range(TOTAL_EVENTS):
-
-        event = generate_event()
-
-        # Validar el evento antes de enviarlo a Kinesis.
-        if not validate_event(event):
-            raise ValueError(
-                f"Evento {i + 1} invalido. "
-                "Se cancela el envio a Kinesis."
-            )
-
-        try:
-            kinesis.put_record(
-                StreamName=STREAM_NAME,
-                Data=json.dumps(event).encode("utf-8"),
-                PartitionKey=event["transaction_id"]
-            )
-
-            successful += 1
-
-            print(
-                f"[{i + 1}/{TOTAL_EVENTS}] "
-                f"{event['event_type']} | "
-                f"${event['amount']:.2f} | "
-                f"{event['timestamp']}"
-            )
-
-        except ClientError as error:
-            print(f"ERROR EN KINESIS: {error}")
-            raise
-
-        if i < TOTAL_EVENTS - 1:
-            time.sleep(INTERVAL_SECONDS)
-
-    print("-" * 55)
-    print(f"EVENTOS ENVIADOS CORRECTAMENTE: {successful}")
+    # Publicacion retirada: rechazar antes de crear cualquier
+    # cliente o sesion AWS.
+    raise SystemExit(PUBLICATION_DISABLED_MESSAGE)
 
 
 if __name__ == "__main__":
