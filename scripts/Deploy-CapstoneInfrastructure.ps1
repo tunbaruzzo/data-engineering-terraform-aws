@@ -3,9 +3,13 @@
 # Deploy: primer despliegue modular, despues de Start-CapstoneBootstrap.ps1.
 # No inicia ni detiene Docker, no borra estados, no migra backends.
 # El apply usa el plan guardado y el override exacto generado por tflocal.
+# -ApplyTool tflocal: aplica ESE MISMO plan auditado con la invocacion literal
+# "tflocal apply <plan>" (retira el override auditado porque tflocal lo regenera,
+# inyecta el bucket del backend solo durante el apply y restaura ambos con hash).
 [CmdletBinding()]
 param(
     [ValidateSet('Inspect','Deploy')][string]$Mode = 'Inspect',
+    [ValidateSet('terraform','tflocal')][string]$ApplyTool = 'terraform',
     [ValidatePattern('^[a-z0-9][a-z0-9_-]*$')]
     [string]$ProjectName = 'data-engineering-capstone-realtime',
     [ValidateRange(1024,65535)][int]$LocalStackPort = 4566,
@@ -493,9 +497,37 @@ endpoints = {
         if ((Get-Sha $backend) -ne $backendHash -or (Get-Sha $override) -ne $overrideHash -or
             (Get-Sha $plan) -ne $planHash) { throw 'Artefactos auditados modificados.' }
 
-        Write-Host "`n===== APPLY DEL PLAN AUDITADO =====" -ForegroundColor Cyan
-        terraform apply -input=false -no-color -lock-timeout=60s $plan
-        Assert-Native 'Apply incompleto; conservar artefactos y no repetir automaticamente' $LASTEXITCODE
+        Write-Host "`n===== APPLY DEL PLAN AUDITADO ($ApplyTool) =====" -ForegroundColor Cyan
+        if ($ApplyTool -eq 'tflocal') {
+            # tflocal aborta si ya existe un override y, con backend parcial, crearia
+            # el bucket por defecto tf-test-state: retirar el override auditado e
+            # inyectar el bucket solo durante el apply. El plan guardado conserva la
+            # configuracion y el backend con los que fue auditado.
+            Remove-Item -LiteralPath $override
+            $applyCode = -1
+            try {
+                $temporary = [regex]::Replace($text,$pattern,$replacement)
+                [System.IO.File]::WriteAllText($backend,$temporary,[System.Text.UTF8Encoding]::new($false))
+                Remove-Item Env:DRY_RUN -ErrorAction SilentlyContinue
+                Write-Host "Comando: tflocal apply -input=false -no-color -lock-timeout=60s $plan"
+                Write-Host "Plan SHA256 antes del apply: $(Get-Sha $plan)"
+                tflocal apply -input=false -no-color -lock-timeout=60s $plan
+                $applyCode = $LASTEXITCODE
+            }
+            finally { [System.IO.File]::WriteAllBytes($backend,$original) }
+            if ((Get-Sha $backend) -ne $backendHash) { throw 'Backend original no restaurado tras tflocal apply.' }
+            if ((Get-Sha $plan) -ne $planHash) { throw 'Plan auditado modificado durante tflocal apply.' }
+            Write-Host "tflocal apply: codigo $applyCode | override temporal de tflocal retirado: $(-not (Test-Path -LiteralPath $override))"
+            Assert-Native 'Apply incompleto; conservar artefactos y no repetir automaticamente' $applyCode
+            # El plan de idempotencia usa el override auditado, no el regenerado.
+            if (Test-Path -LiteralPath $override) { throw 'tflocal dejo un override sin retirar.' }
+            Copy-Item -LiteralPath $audit -Destination $override
+            if ((Get-Sha $override) -ne $overrideHash) { throw 'Override auditado no restaurado.' }
+        }
+        else {
+            terraform apply -input=false -no-color -lock-timeout=60s $plan
+            Assert-Native 'Apply incompleto; conservar artefactos y no repetir automaticamente' $LASTEXITCODE
+        }
         $addresses = @(terraform state list)
         Assert-Native 'Lectura del estado remoto fallida' $LASTEXITCODE
         Assert-Addresses @($addresses | Where-Object { $_ -notmatch '(^|\.)data\.' })

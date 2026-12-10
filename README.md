@@ -1560,6 +1560,235 @@ procedimiento equivalente antes de la entrega. También faltan en este
 README los pasos de `.venv`/requirements (incluido `pytest`), el `.env`
 por laboratorio y la operación de Compose en PowerShell 5.1. Las
 métricas son del emulador y no se extrapolan a AWS.
+(Estos pendientes se resuelven en la sección siguiente.)
+
+### Reproducción desde un clon limpio: prerrequisitos y secuencia
+
+**Qué cubre.** Los pasos que la corrida 1.7 necesitó y que no estaban
+versionados ni documentados: entorno Python, `.env` por laboratorio,
+imágenes, `tflocal apply` literal, esperados independientes,
+publicación por fases (incluido el duplicado de recuperación),
+verificación de Bronze y conciliación. Se ejecuta en PowerShell 5.1
+desde la raíz del clon.
+
+**Reglas de PowerShell 5.1.**
+
+- No redirigir stderr de los scripts ni de las herramientas (`2>&1`,
+  `*>`). PowerShell 5.1 convierte en error terminante el banner de
+  tflocal y el progreso de Docker. Así se interrumpieron gen5 y el
+  primer intento de gen3.
+- Para Compose, si se necesita capturar la salida, envolver toda la
+  invocación en `cmd /c "docker compose ... 2>&1"`.
+- `Initialize-CapstoneSession.ps1` configura **solo la sesión actual**.
+  Para encadenarlo con Compose o con el Submit, invocarlo con punto
+  (`. .\scripts\Initialize-CapstoneSession.ps1 ...`) en la misma
+  ventana.
+
+**1. Prerrequisitos.**
+
+- Herramientas: Python 3.13, Java 11, Maven 3.9, Docker Desktop
+  (Compose v2) y Terraform 1.16.x. Las versiones comprobadas en la
+  corrida 1.7 fueron Python 3.13.7, Java 11.0.33, Maven 3.9.16 y
+  Terraform 1.16.5.
+- Token personal de LocalStack: lo obtiene cada evaluador en su cuenta
+  de LocalStack. No se versiona, no se imprime y no se incluye en
+  evidencias.
+
+**2. Entorno Python.**
+
+`requirements.txt` es el runtime que también usan las imágenes.
+`requirements-dev.txt` lo incluye y agrega `app/requirements.txt`
+(DuckDB y `terraform-local`, que aporta `tflocal`) y `pytest`.
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1          # deja tflocal en el PATH de la sesión
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -B -m pytest -q tests
+mvn -B -f flink-app\pom.xml package   # JAR local (no se versiona)
+```
+
+**3. `.env` por laboratorio.**
+
+Copiar `.env.example` a `.env` y completar:
+
+- `LOCALSTACK_AUTH_TOKEN` con el token personal;
+- contraseñas nuevas para todos los roles (`*_PASSWORD`);
+- `INGESTION_DB_PORT` y `DUCKDB_DB_PORT` con el puerto PostgreSQL
+  del laboratorio;
+- `KINESIS_ENDPOINT_URL` con `http://127.0.0.1:<puerto LocalStack>`.
+
+Los puertos publicados (`LOCALSTACK_PORT`, `POSTGRES_HOST_PORT`,
+`FLINK_UI_PORT`) y el nombre del proyecto los fija
+`Initialize-CapstoneSession.ps1`. El `.env` está en `.gitignore` y no
+debe mostrarse (tampoco `docker compose config`).
+
+**4. Infraestructura con `tflocal apply` literal.**
+
+`Deploy-CapstoneInfrastructure.ps1 -ApplyTool tflocal` aplica **el
+mismo plan guardado y auditado** con la invocación literal
+`tflocal apply <plan>`. El valor por defecto (`terraform`) conserva el
+comportamiento anterior.
+
+Diferencias de la rama `tflocal`, y por qué no alteran las
+condiciones auditadas:
+
+- tflocal aborta si ya existe un override y lo regenera: se retira el
+  override auditado durante el apply.
+- Con backend S3 parcial, tflocal crearía el bucket por defecto
+  `tf-test-state`: se inyecta el bucket del laboratorio en
+  `backend.tf` solo durante el apply y se restauran los bytes
+  originales en un `finally`.
+- El plan guardado contiene la configuración y el backend con los que
+  fue auditado; Terraform rechaza aplicarlo si el estado cambió.
+- Después del apply se comprueba el SHA256 del backend y del plan, y
+  se restaura el override auditado (con su hash) para el plan de
+  idempotencia.
+
+Se conservan todos los controles previos:
+
+- identidad del laboratorio y endpoint de loopback;
+- backend propio por laboratorio;
+- plan auditado de 25 creaciones, sin modificaciones ni eliminaciones;
+- revalidación de hashes antes del apply;
+- protección contra AWS real;
+- verificación por API e idempotencia.
+
+```powershell
+.\scripts\Start-CapstoneBootstrap.ps1 -ProjectName <proyecto-nuevo> -LocalStackPort <ls> -PostgresHostPort <pg> -FlinkUiPort <ui>
+.\scripts\Deploy-CapstoneInfrastructure.ps1 -Mode Deploy -ApplyTool tflocal -ProjectName <proyecto-nuevo> -LocalStackPort <ls> -PostgresHostPort <pg> -FlinkUiPort <ui>
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\deploy\Test-DeployTflocalApply.ps1   # prueba estática, sin ejecutar nada
+```
+
+*Alcance de la validación.* En gen5b, el `tflocal apply` literal se
+ejecutó con una variante temporal no versionada del script, con la
+misma lógica: 25/25, código 0, idempotencia 0 cambios. La opción
+versionada `-ApplyTool tflocal` incorpora esa lógica y agrega la
+comprobación del hash del plan. Se validó sin infraestructura, con
+el parser de PowerShell 5.1 y 19 controles estructurales que detectan
+mutaciones en sus controles; todavía no se ejecutó contra un
+laboratorio.
+
+**5. Imágenes, servicios y job.**
+
+```powershell
+. .\scripts\Initialize-CapstoneSession.ps1 -ProjectName <proyecto> -LocalStackPort <ls> -PostgresHostPort <pg> -FlinkUiPort <ui>
+docker compose build jobmanager taskmanager
+docker compose --profile pipeline build ingest-consumer
+docker compose up -d --no-recreate postgres checkpoint-init jobmanager taskmanager
+.\scripts\Submit-CapstoneFlinkJob.ps1 -Mode Plan -ProjectName <proyecto> -LocalStackPort <ls> -PostgresHostPort <pg> -FlinkUiPort <ui>
+.\scripts\Submit-CapstoneFlinkJob.ps1 -Mode Submit -ProjectName <proyecto> -LocalStackPort <ls> -PostgresHostPort <pg> -FlinkUiPort <ui>
+docker compose --profile pipeline up -d --no-deps ingest-consumer mv-refresh
+```
+
+**6. Lote: manifiesto, esperados independientes y publicación por fases.**
+
+Los manifiestos y resultados se guardan fuera del repositorio, por
+ejemplo en `%LOCALAPPDATA%\DataEngineering\capstone-runs\batches\`.
+
+- `generate` crea el manifiesto e informa la huella.
+- `scripts/independent_expected.py` calcula `expected.txt` solo a
+  partir de los manifiestos, sin importar el productor ni la
+  conciliación:
+  - deduplica por `transaction_id`;
+  - excluye los inválidos;
+  - separa los tardíos;
+  - es acumulativo: recibe todos los manifiestos publicados hasta ese
+    lote, en orden.
+
+  No usar el resumen de `generate` como `expected.txt`.
+- La publicación exige `--confirm-publish` y la huella: sin ella, la
+  fase se rechaza antes de tocar la red.
+- Entre `advance` y `late_invalid`, verificar en la Flink UI que el
+  watermark alcance `expected_watermark_at_least`.
+- Si una publicación falla, no se reenvía: primero se revisa el
+  registro `--publish-log`.
+
+```powershell
+$B = Join-Path $env:LOCALAPPDATA 'DataEngineering\capstone-runs\batches\lote-01'
+$G = '--count','40','--seed','2026','--base-time','2026-12-09T12:00:30Z','--duplicates','4','--out-of-order','4','--late','3','--invalid','7','--close-window'
+.\.venv\Scripts\python.exe -I -B producer\capstone_producer.py generate @G --output "$B\manifest.jsonl"
+.\.venv\Scripts\python.exe -I -B scripts\independent_expected.py --windows 11:59,12:00,12:01 --manifest "$B\manifest.jsonl" --output "$B\expected.txt"
+foreach ($phase in 'main','advance','late_invalid') {   # pausa manual antes de late_invalid
+  .\.venv\Scripts\python.exe -I -B producer\capstone_producer.py publish @G --phase $phase --expect-fingerprint <huella> `
+    --project <proyecto> --localstack-port <ls> --confirm-publish --allow-invalid --publish-log "$B\publish-$phase.jsonl"
+}
+```
+
+El duplicado exacto usado en la recuperación se genera y se publica
+con `scripts/publish_manifest.py`:
+
+- `duplicate` copia una transacción del manifiesto original y genera
+  un manifiesto de un registro;
+- `publish` lo envía con todas las protecciones del productor (huella
+  previa, aislamiento, confirmación explícita).
+
+```powershell
+.\.venv\Scripts\python.exe -I -B scripts\publish_manifest.py duplicate --manifest "$B\manifest.jsonl" --transaction-id <uuid> --source-label lote-01 --output <dir>\manifest-dup-lote01.jsonl
+.\.venv\Scripts\python.exe -I -B scripts\publish_manifest.py publish --manifest <dir>\manifest-dup-lote01.jsonl --expect-fingerprint <huella informada> `
+  --project <proyecto> --localstack-port <ls> --confirm-publish --publish-log <dir>\publish-dup-lote01.jsonl
+```
+
+**7. Verificación de Bronze y conciliación.**
+
+`scripts/verify_bronze.py` lee los objetos de Bronze en LocalStack
+(lectura, con el mismo aislamiento del productor). Firehose concatena
+los registros sin separador, así que el script segmenta cada objeto
+por coincidencia exacta con los registros esperados, lo que admite el
+JSON truncado intencional. Informa:
+
+- faltantes y sobrantes por multiplicidad;
+- contenido no reconocido, con su desplazamiento;
+- objetos con más de una segmentación posible. Una ambigüedad nunca
+  se informa como coincidencia: el resultado es `DIFERENCIAS`.
+
+```powershell
+.\.venv\Scripts\python.exe -I -B scripts\verify_bronze.py --project <proyecto> --localstack-port <ls> `
+  --manifest <lote-01> --manifest <lote-02> --manifest <dup> --manifest <lote-03> --output <evidencia nueva>.json
+.\.venv\Scripts\python.exe -I -B app\reconcile_batch.py --pg-port <pg> --s3-endpoint http://127.0.0.1:<ls> `
+  --window-from <inicio UTC> --window-to <fin UTC exclusivo> --manifest <...> --expected-txt <...> --output <evidencia nueva>.json
+```
+
+Salidas de `verify_bronze.py`: 0 `OK`, 1 diferencias, 2 error. Ni
+`independent_expected.py` ni `verify_bronze.py` sobrescriben archivos
+existentes.
+
+**Pruebas sin red.** `tests/test_reproducibility_tools.py` (17
+pruebas) regenera los tres lotes de la corrida 1.7 y el duplicado, y
+comprueba sus huellas. Cubre:
+
+- los esperados por ventana, que el parser de la conciliación los
+  acepta y la independencia de imports;
+- los controles del publicador;
+- Bronze exacto con el JSON truncado, faltante, sobrante,
+  irreconocible, ambiguo y filtrado por fase.
+
+La salida versionada de `independent_expected.py` coincide en
+cantidades e importes con los `expected.txt` usados en la corrida
+1.7. La única diferencia es de formato: `0.00` en lugar de `0` para
+los importes nulos, que el parser acepta.
+
+**Decisión sobre snapshots Iceberg.** El auxiliar que relacionó
+snapshots con publicaciones solo sirvió para medir la latencia hasta
+el commit, y su resultado está registrado en la evidencia 18. La
+conciliación ya lee y registra los snapshots y la metadata de cada
+tabla, así que no se versiona; queda conservado con la evidencia de
+gen5b.
+
+**Validación declarativa de Terraform AWS (10/12).** Sin backend
+remoto, sin credenciales y sin plan, apply ni consultas a AWS, con
+`TF_DATA_DIR` aislado.
+
+| Control | Resultado |
+|---|---|
+| `terraform fmt -check -recursive` | Código 0 |
+| `init -backend=false -lockfile=readonly`, `dev` y `local` | Código 0; lock files sin cambios |
+| `terraform validate`, `dev` y `local` | `Success! The configuration is valid.` |
+
+Se usó Terraform 1.16.5 con el proveedor AWS 6.68.0. El código de
+`terraform/` es idéntico al de la corrida 1.7 (`52119e0`). La
+validación se hizo después de esa corrida, no durante ella, y es
+estática: no constituye un despliegue ni una prueba en AWS.
 
 ### Estado vigente del Capstone
 
