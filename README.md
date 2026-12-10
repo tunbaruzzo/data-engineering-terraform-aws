@@ -1499,6 +1499,24 @@ candado `pg_try_advisory_lock`), respalda los checkpoints en
 `--backup-dir` (fuera del repositorio) y solo aprueba si valida ambos
 shards.
 
+**Conexión de auditoría del replay (corrección 1.7).** `ingestion_app`
+solo tiene `INSERT` sobre `kinesis_events` y `kinesis_rejected_events`
+(mínimo privilegio), por lo que no puede contar filas. Los conteos y la
+verificación de rechazados usan una segunda conexión, separada, con
+`POSTGRES_ADMIN_USER` / `POSTGRES_ADMIN_PASSWORD` del `.env` local
+(nunca como argumentos ni en logs), con transacciones `READ ONLY`
+verificadas antes de cada consulta y terminadas con rollback. El script
+comprueba que ambas conexiones apuntan a la misma base y servidor; el
+candado, el respaldo, los checkpoints y `persist_batch` siguen con
+`ingestion_app`, sin GRANT nuevos. Es una herramienta operativa
+exclusivamente local: en producción sería preferible un rol auditor
+dedicado con `SELECT` acotado. Prueba de integración sobre PostgreSQL 16
+efímero inicializado con los mismos scripts de `docker-entrypoint-initdb.d`
+del Compose: `tests/test_verify_idempotent_replay_pg.py` (requiere
+`CAPSTONE_TEST_PG_EPHEMERAL=1`, `CAPSTONE_TEST_PG_PORT` y las contraseñas
+`CAPSTONE_TEST_PG_ADMIN_PASSWORD` / `CAPSTONE_TEST_INGESTION_PASSWORD`;
+rechaza los puertos de los laboratorios).
+
 Validación (sin AWS real):
 
 ```powershell

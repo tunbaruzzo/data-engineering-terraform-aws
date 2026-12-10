@@ -93,6 +93,40 @@ class FakeConn:
         return FakeCursor(self)
 
 
+class FakeAudit:
+    """Conexion de auditoria simulada: registra consultas y rollbacks."""
+
+    def __init__(self, read_only="on", rows=None):
+        self.read_only_value = read_only
+        self.rows = list(rows or [])
+        self.sql = []
+        self.rollbacks = 0
+        self.read_only = None
+
+    def cursor(self):
+        audit = self
+
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, sql, params=None):
+                audit.sql.append(sql)
+                self.last = sql
+
+            def fetchone(self):
+                if self.last == "SHOW transaction_read_only":
+                    return (audit.read_only_value,)
+                return audit.rows.pop(0) if audit.rows else (0,)
+        return Cursor()
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
 def record(seq=SEQ):
     return {"SequenceNumber": seq, "Data": b"{}", "ApproximateArrivalTimestamp": datetime.now(timezone.utc)}
 
@@ -152,14 +186,14 @@ class ReplayShardTest(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_valid_checkpoint_replay_is_idempotent(self):
-        report = replay.replay_shard(FakeConn(), None, STREAM, "s0")
+        report = replay.replay_shard(FakeConn(), FakeAudit(), None, STREAM, "s0")
         self.assertEqual((report["kind"], report["inserted"], report["replayed"]), ("valido", 0, 1))
         self.assertTrue(report["checkpoint_unchanged"])
         self.mocks["rejected_exists"].assert_not_called()
 
     def test_rejected_checkpoint_is_handled_explicitly(self):
         self.mocks["classify_record"].return_value = SimpleNamespace(valid=False, reason="negative_amount")
-        report = replay.replay_shard(FakeConn(), None, STREAM, "s0")
+        report = replay.replay_shard(FakeConn(), FakeAudit(), None, STREAM, "s0")
         self.assertEqual(report["kind"], "rechazado (negative_amount)")
         self.assertEqual((report["rejected_before"], report["rejected_after"]), (2, 2))
         self.mocks["rejected_exists"].assert_called_once()
@@ -168,19 +202,19 @@ class ReplayShardTest(unittest.TestCase):
         self.mocks["classify_record"].return_value = SimpleNamespace(valid=False, reason="negative_amount")
         self.mocks["rejected_exists"].return_value = False
         with self.assertRaises(replay.ReplayError):
-            replay.replay_shard(FakeConn(), None, STREAM, "s0")
+            replay.replay_shard(FakeConn(), FakeAudit(), None, STREAM, "s0")
         self.mocks["persist_batch"].assert_not_called()
 
     def test_new_rows_fail(self):
         self.mocks["persist_batch"].return_value = replay.consumer.BatchOutcome(inserted=1)
         self.mocks["count_rows"].side_effect = [(10, 2), (11, 2)]
         with self.assertRaises(replay.ReplayError):
-            replay.replay_shard(FakeConn(), None, STREAM, "s0")
+            replay.replay_shard(FakeConn(), FakeAudit(), None, STREAM, "s0")
 
     def test_missing_checkpoint_is_not_skipped(self):
         self.mocks["get_last_checkpoint"].return_value = None
         with self.assertRaises(replay.ReplayError):
-            replay.replay_shard(FakeConn(), None, STREAM, "s0")
+            replay.replay_shard(FakeConn(), FakeAudit(), None, STREAM, "s0")
 
 
 class RunTest(unittest.TestCase):
@@ -189,7 +223,7 @@ class RunTest(unittest.TestCase):
                 mock.patch.object(replay, "replay_shard") as replay_shard:
             conn = FakeConn(lock_free=False)
             with self.assertRaises(replay.ReplayError):
-                replay.run(conn, None, STREAM, ["s0", "s1"], tmp)
+                replay.run(conn, FakeAudit(), None, STREAM, ["s0", "s1"], tmp)
             replay_shard.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [])
             self.assertFalse(conn.unlocked)
@@ -200,7 +234,7 @@ class RunTest(unittest.TestCase):
                                   side_effect=[{"shard_id": "s0"}, replay.ReplayError("x")]) as replay_shard:
             conn = FakeConn()
             with self.assertRaises(replay.ReplayError):
-                replay.run(conn, None, STREAM, ["s0", "s1"], tmp)
+                replay.run(conn, FakeAudit(), None, STREAM, ["s0", "s1"], tmp)
             self.assertEqual(replay_shard.call_count, 2)
             self.assertTrue(conn.unlocked)
             backups = list(Path(tmp).glob("replay-checkpoints-backup-*.json"))
@@ -212,7 +246,7 @@ class RunTest(unittest.TestCase):
     def test_requires_two_shards(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertRaises(replay.ReplayError):
-                replay.run(FakeConn(), None, STREAM, ["s0"], tmp)
+                replay.run(FakeConn(), FakeAudit(), None, STREAM, ["s0"], tmp)
 
     def test_backup_never_overwrites(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -220,6 +254,54 @@ class RunTest(unittest.TestCase):
             replay.backup_checkpoints(FakeConn(), STREAM, tmp, now=now)
             with self.assertRaises(FileExistsError):
                 replay.backup_checkpoints(FakeConn(), STREAM, tmp, now=now)
+
+
+class AuditConnectionTest(unittest.TestCase):
+    CONFIG = SimpleNamespace(db_host="127.0.0.1", db_port=5999, db_name="lakehouse", db_user="ingestion_app")
+
+    def test_missing_credentials_are_refused(self):
+        with self.assertRaises(replay.ReplayError):
+            replay.create_audit_connection(self.CONFIG, env={}, connect=mock.Mock())
+
+    def test_consumer_role_is_refused(self):
+        env = {"POSTGRES_ADMIN_USER": "ingestion_app", "POSTGRES_ADMIN_PASSWORD": "x"}
+        connect = mock.Mock()
+        with self.assertRaises(replay.ReplayError):
+            replay.create_audit_connection(self.CONFIG, env=env, connect=connect)
+        connect.assert_not_called()
+
+    def test_same_target_and_read_only_options(self):
+        env = {"POSTGRES_ADMIN_USER": "postgres", "POSTGRES_ADMIN_PASSWORD": "x"}
+        connect = mock.Mock(return_value=SimpleNamespace())
+        conn = replay.create_audit_connection(self.CONFIG, env=env, connect=connect)
+        kwargs = connect.call_args.kwargs
+        self.assertEqual((kwargs["host"], kwargs["port"], kwargs["dbname"]), ("127.0.0.1", 5999, "lakehouse"))
+        self.assertIn("default_transaction_read_only=on", kwargs["options"])
+        self.assertFalse(kwargs["autocommit"])
+        self.assertTrue(conn.read_only)
+
+    def test_fetch_requires_read_only_and_always_rolls_back(self):
+        audit = FakeAudit(rows=[(7,)])
+        self.assertEqual(replay.audit_fetchone(audit, "SELECT 7"), (7,))
+        self.assertEqual(audit.rollbacks, 1)
+        audit = FakeAudit(read_only="off")
+        with self.assertRaises(replay.ReplayError):
+            replay.audit_fetchone(audit, "SELECT 1")
+        self.assertNotIn("SELECT 1", audit.sql)
+        self.assertEqual(audit.rollbacks, 1)
+
+    def test_identity_mismatch_is_refused(self):
+        conn = mock.MagicMock()
+        conn.cursor.return_value.__enter__.return_value.fetchone.return_value = (
+            "lakehouse", 5432, "t0", "ingestion_app")
+        same = FakeAudit(rows=[("lakehouse", 5432, "t0", "postgres")])
+        self.assertEqual(replay.verify_same_database(conn, same, "ingestion_app"), "lakehouse")
+        other = FakeAudit(rows=[("postgres", 5432, "t0", "postgres")])
+        with self.assertRaises(replay.ReplayError):
+            replay.verify_same_database(conn, other, "ingestion_app")
+        same_role = FakeAudit(rows=[("lakehouse", 5432, "t0", "ingestion_app")])
+        with self.assertRaises(replay.ReplayError):
+            replay.verify_same_database(conn, same_role, "ingestion_app")
 
 
 class MainTest(unittest.TestCase):
