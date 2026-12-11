@@ -83,8 +83,8 @@ Cada componente se documenta con el mismo criterio: qué se implementó, por qu�
 | Observabilidad | ✅ Validado | Lag de ingesta por evento, atraso por shard, checkpoints y frescura de la vista |
 | Reproducibilidad desde clon limpio | ✅ Validado | gen5b (corrida definitiva) y gen6 (procedimiento versionado con un lote de humo de 10 registros); alcance en la sección 14.1 |
 | Arquitectura AWS | ✅ Validación estática | `terraform fmt`, `init -backend=false` y `validate`; sin plan ni apply |
-| DAAT (documento de arquitectura) | ⏳ En elaboración | — |
-| Auditoría final de secretos y enlaces | ⏳ Pendiente (cierre) | — |
+| DAAT | ✅ Redactado | Se entrega como PDF separado del repositorio (`Gabriela_Baruzzo_Capstone_RealTime.pdf`). |
+| Auditoría de secretos | ✅ Realizada | Auditoría del árbol vigente y del historial sin hallazgos de credenciales reales. |
 
 ## 3. Arquitectura local
 
@@ -307,13 +307,27 @@ flowchart LR
 
 ### 9.1 Clonar y definir el laboratorio
 
-Se define un nombre de proyecto y tres puertos que no estén en uso. Cada laboratorio tiene sus propios contenedores, volúmenes, estado Terraform y catálogo: así una ejecución nueva no puede mezclar datos con otra anterior.
+**Clonar el repositorio.**
 
 ```powershell
 git clone https://github.com/tunbaruzzo/data-engineering-terraform-aws.git
 Set-Location data-engineering-terraform-aws
-git switch feature/capstone-realtime                    # EJEMPLO: o la versión indicada en el DAAT
+```
 
+Después del clon, elegir **una** de estas dos alternativas; no son pasos sucesivos:
+
+- **Versión integrada (`main`).** Es la rama predeterminada del repositorio, de modo que el clon ya queda en ella y no hace falta ningún comando adicional.
+- **Versión exacta identificada en el DAAT.** Para reproducir el código tal como se evaluó, posicionarse en el commit o tag que cita el documento. Git queda en modo *detached HEAD*, adecuado para reproducir y no para desarrollar:
+
+  ```powershell
+  git switch --detach <commit-o-tag>                   # COMPLETAR: commit o tag indicado en el DAAT
+  ```
+
+La rama `feature/capstone-realtime` se conserva como registro del desarrollo del proyecto final.
+
+**Definir el laboratorio.** Se define un nombre de proyecto y tres puertos que no estén en uso. Cada laboratorio tiene sus propios contenedores, volúmenes, estado Terraform y catálogo: así una ejecución nueva no puede mezclar datos con otra anterior.
+
+```powershell
 $Proj = 'data-engineering-capstone-eval'                # EJEMPLO: nombre nuevo (minúsculas, dígitos, - o _)
 $Ls = 4590; $Pg = 5450; $Ui = 8095                      # EJEMPLO: puertos libres (LocalStack, PostgreSQL, Flink UI)
 $Py = '.\.venv\Scripts\python.exe'
@@ -873,7 +887,7 @@ A lo largo de las pre-entregas, la documentación incluyó, además del funciona
 
 - **Laboratorio aislado.** Todo se ejecuta en LocalStack y en contenedores locales, con endpoints de loopback, credenciales ficticias y un proyecto Docker independiente por ejecución.
 - **Protección contra AWS real.** Los scripts y herramientas rechazan perfiles, tokens o endpoints AWS heredados y exigen la cuenta local de LocalStack antes de operar; el despliegue audita cada URL del plan. Las definiciones AWS solo se validan con `terraform validate`, sin backend remoto ni credenciales (sección 15).
-- **Nada sensible en el repositorio.** `.env`, estados y planes Terraform, credenciales, JAR, `.venv` y cachés están excluidos; los registros de ejecución se guardan fuera del repositorio. Los estados y planes se tratan como potencialmente sensibles: pueden contener identificadores, configuración y valores de los recursos. La auditoría final de secretos del repositorio y de las capturas forma parte del cierre del proyecto y todavía está pendiente.
+- **Nada sensible en el repositorio.** `.env`, estados y planes Terraform, credenciales, JAR, `.venv` y cachés están excluidos; los registros de ejecución se guardan fuera del repositorio. Los estados y planes se tratan como potencialmente sensibles: pueden contener identificadores, configuración y valores de los recursos. La auditoría de secretos del árbol vigente y del historial del repositorio no detectó credenciales reales; algunas capturas históricas de las pre-entregas muestran identificadores de cuenta AWS e información personal, que no constituyen secretos.
 - **Mínimo privilegio.** Roles PostgreSQL separados por función y políticas IAM acotadas a recursos concretos, con las excepciones justificadas más abajo.
 - **Validar no es desplegar.** Que Terraform valide la arquitectura AWS no implica que funcione en una cuenta real ni que tenga costo cero: un `apply` sobre `terraform/environments/dev` crearía recursos facturables mientras permanezcan activos, como la aplicación de Managed Service for Apache Flink, el workgroup de Redshift Serverless, los shards de Kinesis, Firehose y el almacenamiento en S3. Antes de cualquier despliegue futuro habría que revisar el plan completo y planificar la detención o eliminación de esos recursos al terminar. El análisis de costos se desarrolla en el DAAT, con fuentes vigentes.
 - **Recursos de etapas anteriores.** El Capstone no creó recursos en AWS. Los recursos conservados de las pre-entregas se describen en [README_PREENTREGAS.md](README_PREENTREGAS.md) y su facturación se revisa de manera independiente; no se afirma un costo AWS nulo.
@@ -1050,4 +1064,4 @@ docker compose stop localstack                                      # con PERSIS
 |---|---|
 | [docs/HISTORIAL_CAPSTONE.md](docs/HISTORIAL_CAPSTONE.md) | Desarrollo cronológico del Capstone: laboratorios gen3 a gen6, incidencias (colisión de UID, classloader del driver JDBC, defectos corregidos durante la corrida), decisiones, resultados intermedios y procedimientos históricos |
 | [README_PREENTREGAS.md](README_PREENTREGAS.md) | Arquitecturas, procedimientos y evidencias de las seis pre-entregas, con rutas y comandos de cada etapa |
-| DAAT (`Gabriela_Baruzzo_Capstone_RealTime.pdf`) | Documento de arquitectura y auditoría técnica: diagramas, configuración crítica, análisis de fallos, trade-offs y plan de migración a AWS (en elaboración) |
+| DAAT (`Gabriela_Baruzzo_Capstone_RealTime.pdf`) | Documento de arquitectura y auditoría técnica: diagramas, configuración crítica, análisis de fallos, trade-offs y plan de migración a AWS. Se presenta como PDF separado del repositorio |
