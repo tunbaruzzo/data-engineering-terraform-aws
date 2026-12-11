@@ -1,0 +1,5 @@
+# Entorno de desarrollo y pruebas del host (.venv). Las imagenes Docker usan
+# solo requirements.txt (lista blanca del Dockerfile del perfil pipeline).
+-r requirements.txt
+-r app/requirements.txt
+pytest==9.2.0

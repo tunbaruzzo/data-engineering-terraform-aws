@@ -1,9 +1,13 @@
 # ============================================================
-# DATA ENGINEERING - LABORATORIO LAKEHOUSE LOCAL
-# PRE-ENTREGA 05
+# DATA ENGINEERING - CAPSTONE REALTIME
+# PROYECTO FINAL - LABORATORIO LOCAL AISLADO
 # ============================================================
+# Los puertos publicados se pueden configurar desde el host.
+# Los puertos internos y los nombres de servicios no cambian.
+# Usar un nombre de proyecto nuevo para cada reconstruccion
+# integral; no reutilizar volumenes de laboratorios historicos.
 
-name: data-engineering-pre05
+name: ${COMPOSE_PROJECT_NAME:-data-engineering-capstone-realtime}
 
 services:
 
@@ -12,31 +16,42 @@ services:
   # ==========================================================
 
   localstack:
-    image: localstack/localstack:latest
+    # Imagen local verificada: LocalStack 2026.10.8.
+    image: localstack/localstack@sha256:be800da7b2f20deeebb1a4fef113ff4fc7fa28871cac4de5036a1ac69e22b6dc
 
     ports:
-      - "127.0.0.1:4566:4566"
+      - "127.0.0.1:${LOCALSTACK_PORT:-4566}:4566"
 
     environment:
       LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:?Token requerido}
-      SERVICES: s3,kinesis,iam,sts
+      # Firehose local usa KCL y DynamoDB para gestionar leases de shards.
+      SERVICES: s3,kinesis,iam,sts,ec2,firehose,cloudwatch,logs,dynamodb
+      # No se necesitan AMI para probar VPC, subredes y rutas.
+      EC2_DOWNLOAD_DEFAULT_IMAGES: "0"
       DEBUG: "0"
-      PERSISTENCE: "1"
+      # Hobby no incluye la persistencia por snapshots.
+      # No asumir que reutilizar el volumen equivale a un entorno limpio.
+      PERSISTENCE: "0"
 
     volumes:
+      # Volumen aislado por proyecto Compose. La reconstruccion integral
+      # debe comenzar con almacenamiento nuevo, sin borrar el historico.
       - localstack_data:/var/lib/localstack
 
-    restart: unless-stopped
+    # Evitar iniciar automaticamente un laboratorio parcial tras un reinicio.
+    restart: "no"
 
   # ==========================================================
-  # POSTGRESQL - CATALOGO JDBC DE ICEBERG
+  # POSTGRESQL - CATALOGO JDBC DE ICEBERG Y RAMA ANALITICA
   # ==========================================================
 
   postgres:
-    image: postgres:16-alpine
+    # Imagen local verificada: PostgreSQL 16.16 (Alpine), la misma
+    # utilizada en gen4, gen5b y gen6 (ID = digest en el almacen local).
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
 
     ports:
-      - "127.0.0.1:5433:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
 
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
@@ -47,77 +62,268 @@ services:
       MV_REFRESH_DB_PASSWORD: ${MV_REFRESH_DB_PASSWORD:?Password refresh requerido}
       DUCKDB_DB_PASSWORD: ${DUCKDB_DB_PASSWORD:?Password DuckDB requerido}
 
-
     volumes:
+      # Persistente durante el ciclo de vida de este proyecto Compose.
+      # No reutilizar un catalogo JDBC ni checkpoints de otro laboratorio.
       - postgres_data:/var/lib/postgresql/data
       - ./sql/preentrega06.sql:/docker-entrypoint-initdb.d/01_preentrega06.sql:ro
+      # Capstone: migracion incremental (bitacora de refrescos y permisos).
+      # En bases existentes se aplica aparte: el init solo corre con volumen vacio.
+      - ./sql/migrations/001_capstone_pipeline.sql:/docker-entrypoint-initdb.d/02_capstone_pipeline.sql:ro
+      # Capstone: lectura de mv_refresh_log para la conciliacion DuckDB (frescura).
+      - ./sql/migrations/002_duckdb_refresh_freshness.sql:/docker-entrypoint-initdb.d/03_duckdb_refresh_freshness.sql:ro
       - ./sql/postgres/99_set_passwords.sh:/docker-entrypoint-initdb.d/99_set_passwords.sh:ro
 
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d lakehouse"]
+      # Usar TCP para no confundir el servidor temporal de inicializacion
+      # con el servidor definitivo. pg_isready no verifica todo el esquema.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 10s
       timeout: 5s
       retries: 5
 
-    restart: unless-stopped
+    # El volumen permanece; el inicio del laboratorio es explicito.
+    restart: "no"
 
   # ==========================================================
   # APACHE FLINK - JOBMANAGER
   # ==========================================================
 
-  jobmanager:
+  # Preparar permisos del volumen antes de iniciar Flink.
+  checkpoint-init:
     image: flink:1.20.5-scala_2.12-java11
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["chown flink:flink /opt/flink/checkpoints && chmod 0770 /opt/flink/checkpoints"]
+    network_mode: none
+    restart: "no"
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
+
+  jobmanager:
+    # Imagen oficial + driver JDBC PostgreSQL en /opt/flink/lib (ver docker/flink/Dockerfile).
+    image: data-engineering-capstone-flink:1.20.5-pg42.7.8
+    build:
+      context: ./docker/flink
 
     command: jobmanager
 
     ports:
-      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:${FLINK_UI_PORT:-8081}:8081"
 
     environment:
+      # Credenciales ficticias, exclusivas del entorno emulado.
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
-      AWS_REGION: us-east-1
-      AWS_DEFAULT_REGION: us-east-1
+      AWS_REGION: ${KINESIS_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${KINESIS_REGION:-us-east-1}
       POSTGRES_USER: ${CATALOG_DB_USER:?Usuario catalogo requerido}
       POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:?Password catalogo requerido}
+      # Configuracion compartida por los procesos Flink.
+      FLINK_LOCALSTACK_ENDPOINT: http://localstack:4566
+      FLINK_WAREHOUSE_URI: ${FLINK_WAREHOUSE_URI:-s3://lakehouse/warehouse}
+      FLINK_CATALOG_NAME: ${FLINK_CATALOG_NAME:-jdbc_catalog}
+      FLINK_ICEBERG_DATABASE: ${FLINK_ICEBERG_DATABASE:-lakehouse_db}
+      FLINK_ICEBERG_TABLE: ${FLINK_ICEBERG_TABLE:-transaction_metrics}
+      FLINK_CATALOG_JDBC_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_DB:?POSTGRES_DB es obligatorio}"
+      FLINK_PARALLELISM: ${FLINK_PARALLELISM:-1}
+      FLINK_SINK_PARALLELISM: ${FLINK_SINK_PARALLELISM:-1}
+      # Event time, deduplicacion y cuarentena (1.6). Vacio = valor por defecto de JobSettings.
+      FLINK_WINDOW_SECONDS: ${FLINK_WINDOW_SECONDS:-}
+      FLINK_WATERMARK_SECONDS: ${FLINK_WATERMARK_SECONDS:-}
+      FLINK_IDLENESS_SECONDS: ${FLINK_IDLENESS_SECONDS:-}
+      FLINK_ALLOWED_LATENESS_SECONDS: ${FLINK_ALLOWED_LATENESS_SECONDS:-}
+      FLINK_DEDUP_TTL_HOURS: ${FLINK_DEDUP_TTL_HOURS:-}
+      FLINK_CHECKPOINT_INTERVAL_SECONDS: ${FLINK_CHECKPOINT_INTERVAL_SECONDS:-}
+      FLINK_LATE_TABLE: ${FLINK_LATE_TABLE:-}
+      FLINK_INVALID_TABLE: ${FLINK_INVALID_TABLE:-}
 
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
-        parallelism.default: 1
+        parallelism.default: ${FLINK_PARALLELISM:-1}
+        execution.checkpointing.storage: filesystem
+        execution.checkpointing.dir: file:///opt/flink/checkpoints
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+        # Estrategia de reinicio: unica definicion, en el JobManager (la aplica el
+        # scheduler y la lee "flink run"); el job no la sobrescribe por codigo.
+        restart-strategy.type: exponential-delay
+        restart-strategy.exponential-delay.initial-backoff: 5 s
+        restart-strategy.exponential-delay.max-backoff: 60 s
+        restart-strategy.exponential-delay.backoff-multiplier: 2.0
+        restart-strategy.exponential-delay.jitter-factor: 0.1
+        restart-strategy.exponential-delay.reset-backoff-threshold: 5 min
+        restart-strategy.exponential-delay.attempts-before-reset-backoff: 5
+
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
 
     depends_on:
-      - localstack
-      - postgres
+      localstack:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      checkpoint-init:
+        condition: service_completed_successfully
 
   # ==========================================================
   # APACHE FLINK - TASKMANAGER
   # ==========================================================
 
   taskmanager:
-    image: flink:1.20.5-scala_2.12-java11
+    # Misma imagen personalizada que el JobManager.
+    image: data-engineering-capstone-flink:1.20.5-pg42.7.8
+    build:
+      context: ./docker/flink
 
     command: taskmanager
 
     environment:
+      # Credenciales ficticias, exclusivas del entorno emulado.
       AWS_ACCESS_KEY_ID: test
       AWS_SECRET_ACCESS_KEY: test
-      AWS_REGION: us-east-1
-      AWS_DEFAULT_REGION: us-east-1
+      AWS_REGION: ${KINESIS_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${KINESIS_REGION:-us-east-1}
       POSTGRES_USER: ${CATALOG_DB_USER:?Usuario catalogo requerido}
       POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD:?Password catalogo requerido}
+      # Configuracion compartida por los procesos Flink.
+      FLINK_LOCALSTACK_ENDPOINT: http://localstack:4566
+      FLINK_WAREHOUSE_URI: ${FLINK_WAREHOUSE_URI:-s3://lakehouse/warehouse}
+      FLINK_CATALOG_NAME: ${FLINK_CATALOG_NAME:-jdbc_catalog}
+      FLINK_ICEBERG_DATABASE: ${FLINK_ICEBERG_DATABASE:-lakehouse_db}
+      FLINK_ICEBERG_TABLE: ${FLINK_ICEBERG_TABLE:-transaction_metrics}
+      FLINK_CATALOG_JDBC_URL: "jdbc:postgresql://postgres:5432/${POSTGRES_DB:?POSTGRES_DB es obligatorio}"
+      FLINK_PARALLELISM: ${FLINK_PARALLELISM:-1}
+      FLINK_SINK_PARALLELISM: ${FLINK_SINK_PARALLELISM:-1}
+      # Event time, deduplicacion y cuarentena (1.6). Vacio = valor por defecto de JobSettings.
+      FLINK_WINDOW_SECONDS: ${FLINK_WINDOW_SECONDS:-}
+      FLINK_WATERMARK_SECONDS: ${FLINK_WATERMARK_SECONDS:-}
+      FLINK_IDLENESS_SECONDS: ${FLINK_IDLENESS_SECONDS:-}
+      FLINK_ALLOWED_LATENESS_SECONDS: ${FLINK_ALLOWED_LATENESS_SECONDS:-}
+      FLINK_DEDUP_TTL_HOURS: ${FLINK_DEDUP_TTL_HOURS:-}
+      FLINK_CHECKPOINT_INTERVAL_SECONDS: ${FLINK_CHECKPOINT_INTERVAL_SECONDS:-}
+      FLINK_LATE_TABLE: ${FLINK_LATE_TABLE:-}
+      FLINK_INVALID_TABLE: ${FLINK_INVALID_TABLE:-}
 
       FLINK_PROPERTIES: |
         jobmanager.rpc.address: jobmanager
         taskmanager.numberOfTaskSlots: 2
-        parallelism.default: 1
+        parallelism.default: ${FLINK_PARALLELISM:-1}
+        execution.checkpointing.storage: filesystem
+        execution.checkpointing.dir: file:///opt/flink/checkpoints
+        execution.checkpointing.externalized-checkpoint-retention: RETAIN_ON_CANCELLATION
+
+    volumes:
+      - flink_checkpoints:/opt/flink/checkpoints
 
     depends_on:
       - jobmanager
 
+  # ==========================================================
+  # PIPELINE PYTHON (perfil "pipeline"; no arranca con un "up" comun)
+  # ==========================================================
+  # Uso: docker compose --profile pipeline up -d --no-deps ingest-consumer mv-refresh
+  # Requiere LocalStack con el stream creado, PostgreSQL inicializado (incluida
+  # sql/migrations/001_capstone_pipeline.sql) y las variables de .env.
+  # Endpoints internos de la red Compose del proyecto; credenciales ficticias
+  # para Kinesis. Los scripts rechazan cualquier otro destino.
+
+  ingest-consumer:
+    profiles: ["pipeline"]
+    image: data-engineering-capstone-pipeline:py3.13.7-r1
+    build:
+      context: .
+      dockerfile: docker/pipeline/Dockerfile
+    command: ["python", "ingest-consumer/consumer_kinesis_postgres.py"]
+
+    environment:
+      KINESIS_ENDPOINT_URL: http://localstack:4566
+      KINESIS_STREAM_NAME: ${KINESIS_STREAM_NAME:-data-engineering-local-stream}
+      KINESIS_REGION: ${KINESIS_REGION:-us-east-1}
+      INGESTION_DB_HOST: postgres
+      INGESTION_DB_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
+      INGESTION_DB_USER: ingestion_app
+      INGESTION_DB_PASSWORD: ${INGESTION_DB_PASSWORD:?Password ingesta requerido}
+      # GetRecords: 5 llamadas/s por shard; el consumidor exige >= 0.2 s.
+      CONSUMER_POLL_INTERVAL_SECONDS: ${CONSUMER_POLL_INTERVAL_SECONDS:-1}
+      CONSUMER_GET_RECORDS_LIMIT: ${CONSUMER_GET_RECORDS_LIMIT:-1000}
+      CONSUMER_MAX_RETRIES: ${CONSUMER_MAX_RETRIES:-8}
+      CONSUMER_STATS_INTERVAL_SECONDS: ${CONSUMER_STATS_INTERVAL_SECONDS:-30}
+      CONSUMER_HEARTBEAT_FILE: /tmp/ingest-consumer.heartbeat
+
+    healthcheck:
+      # Latido escrito al terminar cada vuelta completa sobre los shards.
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time() - os.path.getmtime('/tmp/ingest-consumer.heartbeat') < 60 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+    # SIGTERM: termina la transaccion en curso y sale con codigo 0.
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    # Reintentos acotados: 75 = transitorios agotados, 78 = error permanente.
+    restart: on-failure:5
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+    depends_on:
+      localstack:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  mv-refresh:
+    profiles: ["pipeline"]
+    image: data-engineering-capstone-pipeline:py3.13.7-r1
+    build:
+      context: .
+      dockerfile: docker/pipeline/Dockerfile
+    command: ["python", "scripts/refresh_materialized_view.py", "--loop"]
+
+    environment:
+      MV_REFRESH_DB_HOST: postgres
+      MV_REFRESH_DB_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB es obligatorio}
+      MV_REFRESH_DB_USER: mv_refresh_app
+      MV_REFRESH_DB_PASSWORD: ${MV_REFRESH_DB_PASSWORD:?Password refresh requerido}
+      MV_REFRESH_INTERVAL_SECONDS: ${PIPELINE_MV_REFRESH_INTERVAL_SECONDS:-30}
+      MV_REFRESH_HEARTBEAT_FILE: /tmp/mv-refresh.heartbeat
+
+    healthcheck:
+      # Latido tras cada refresco OK u omitido; tolera hasta 4 intervalos de 30 s.
+      test: ["CMD", "python", "-c", "import os,sys,time; sys.exit(0 if time.time() - os.path.getmtime('/tmp/mv-refresh.heartbeat') < 120 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    restart: on-failure:5
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
 # ============================================================
-# VOLUMENES PERSISTENTES
+# VOLUMENES AISLADOS POR PROYECTO COMPOSE
 # ============================================================
 
 volumes:
+  # Almacenamiento de LocalStack, sin garantia de durabilidad de AWS.
   localstack_data:
+  # Datos PostgreSQL persistentes dentro del proyecto correspondiente.
   postgres_data:
+  # Checkpoints compartidos dentro del mismo proyecto Docker.
+  flink_checkpoints:

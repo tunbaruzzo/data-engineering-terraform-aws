@@ -1,0 +1,7 @@
+# Lista blanca del contexto de docker/pipeline/Dockerfile (contexto = raiz del repo).
+# Todo queda excluido salvo los archivos que la imagen necesita.
+*
+!requirements.txt
+!common/event_contract.py
+!ingest-consumer/consumer_kinesis_postgres.py
+!scripts/refresh_materialized_view.py

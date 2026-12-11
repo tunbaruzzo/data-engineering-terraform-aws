@@ -1,2000 +1,1067 @@
-# Data Engineering — Infraestructura, streaming y Lakehouse
+# Data Engineering — Real-Time Lakehouse (Proyecto Final)
 
-Proyecto de Data Engineering desarrollado progresivamente mediante **Terraform (Infrastructure as Code)** sobre AWS y laboratorios locales con Kubernetes y Docker Compose. Incluye infraestructura base, ingesta de eventos hacia **S3 Bronze**, procesamiento streaming con **Apache Flink** y una capa analítica **Lakehouse con Apache Iceberg, S3, JdbcCatalog sobre PostgreSQL y AWS Glue Data Catalog**. La Pre-entrega 06 incorpora una rama de ingesta directa a PostgreSQL, analítica mediante vistas materializadas, integración de ambas ramas con DuckDB y una definición Terraform de Redshift Serverless validada estáticamente. Cada pre-entrega describe su alcance, validación y limitaciones.
+Procesamiento de eventos en tiempo real con infraestructura como código, tres ramas de persistencia y conciliación verificable. Implementación local reproducible con Docker Compose y LocalStack, y definición declarativa para una migración a servicios administrados de AWS.
 
-| Parámetro | Valor |
-|---|---|
-| Entorno | `dev` (AWS) y laboratorio local |
-| Región AWS | `us-east-1` |
-| Infraestructura como código | Terraform (HCL) |
-| Productor simulado | Python + Boto3 |
-| Almacenamiento de datos crudos | Amazon S3, prefijo `bronze/` |
-| Almacenamiento analítico | Apache Iceberg sobre S3 (AWS Glue) y S3 LocalStack (JdbcCatalog sobre PostgreSQL) |
-| Procesamiento streaming | Apache Flink (Java / PyFlink); laboratorio alternativo Kafka + Spark en Kubernetes |
-| Analítica caliente e integrada | PostgreSQL (JSONB y vista materializada), DuckDB (PostgreSQL + Iceberg) |
-| Evolución AWS de la analítica | Redshift Serverless e IAM: Terraform validado, sin despliegue en la Pre-entrega 06 |
+> **Cómo está organizada la documentación.** Este README presenta la implementación vigente: qué hace el sistema, por qué se diseñó así, cómo reproducirlo desde un clon limpio y qué se validó. El recorrido completo del desarrollo se conserva en dos documentos históricos:
+>
+> - [Historial del Capstone](docs/HISTORIAL_CAPSTONE.md): laboratorios sucesivos, incidencias, decisiones técnicas, correcciones y resultados intermedios del proyecto final.
+> - [Documentación de las pre-entregas](README_PREENTREGAS.md): arquitecturas, procedimientos y evidencias de las seis etapas previas, sobre las que se construyó este proyecto.
+>
+> Los comandos de esos documentos registran lo ejecutado en cada etapa; para operar el sistema actual se usa la [guía de reproducción](#9-guía-de-reproducción-desde-un-clon-limpio) de este README.
 
-## Pre-entrega 1 — Infraestructura base con Terraform y AWS
+## Índice
 
-### Descripción y objetivos
-
-La primera etapa implementa una infraestructura de desarrollo modular, reproducible y reutilizable. Sus objetivos fueron:
-
-- Configurar un **backend remoto** de Terraform en Amazon S3.
-- Implementar el bloqueo del estado (*state locking*) mediante Amazon DynamoDB.
-- Crear una **VPC** con dos subredes privadas distribuidas entre zonas de disponibilidad.
-- Configurar una tabla de rutas privada y un **S3 Gateway Endpoint**.
-- Crear un bucket S3 para los datos del proyecto, con controles de acceso, versionado y cifrado.
-- Definir roles IAM de procesamiento y auditoría, junto con permisos limitados al prefijo autorizado de datos.
-- Separar los componentes en módulos reutilizables e invocarlos desde `environments/dev`.
-
-### Arquitectura base
-
-```mermaid
-flowchart TD
-    TF[Terraform]
-    TF --> S3STATE[S3 - Terraform State]
-    TF --> DDB[DynamoDB - State Locking]
-    TF --> VPC[VPC DEV]
-    VPC --> SUBA[Private Subnet A]
-    VPC --> SUBB[Private Subnet B]
-    SUBA --> RT[Private Route Table]
-    SUBB --> RT
-    RT --> VPCE[S3 Gateway Endpoint]
-    VPCE --> S3DATA[S3 Data Lake]
-    TF --> IAMPROC[IAM Processing Role]
-    TF --> IAMAUDIT[IAM Audit Role]
-    IAMPROC --> POLICY[S3 Least Privilege Policy]
-    POLICY --> S3DATA
-```
-
-### Organización de módulos
-
-- `modules/network`: VPC, subredes, rutas y endpoint de S3.
-- `modules/storage`: bucket S3 de datos y su configuración.
-- `modules/identity`: roles IAM de procesamiento y auditoría, y políticas relacionadas.
-- `environments/dev`: composición de módulos, variables, provider y backend remoto.
-
-El backend de Terraform se administra por separado del bucket de datos del Data Lake.
+1. [Presentación y objetivo del proyecto](#1-presentación-y-objetivo-del-proyecto)
+2. [Alcance y resultados principales](#2-alcance-y-resultados-principales)
+3. [Arquitectura local](#3-arquitectura-local)
+4. [Tecnologías y responsabilidades](#4-tecnologías-y-responsabilidades)
+5. [Arquitectura propuesta en AWS](#5-arquitectura-propuesta-en-aws)
+6. [Estructura del repositorio](#6-estructura-del-repositorio)
+7. [Requisitos previos](#7-requisitos-previos)
+8. [Configuración del entorno](#8-configuración-del-entorno)
+9. [Guía de reproducción desde un clon limpio](#9-guía-de-reproducción-desde-un-clon-limpio)
+10. [Procesamiento y contrato de eventos](#10-procesamiento-y-contrato-de-eventos)
+11. [Consistencia, deduplicación y conciliación](#11-consistencia-deduplicación-y-conciliación)
+12. [Observabilidad y recuperación](#12-observabilidad-y-recuperación)
+13. [Seguridad y control de costos](#13-seguridad-y-control-de-costos)
+14. [Evidencias y resultados (gen5b y gen6)](#14-evidencias-y-resultados-gen5b-y-gen6)
+15. [Validación declarativa de AWS](#15-validación-declarativa-de-aws)
+16. [Apagado seguro y limitaciones](#16-apagado-seguro-y-limitaciones)
+17. [Documentación complementaria](#17-documentación-complementaria)
 
 ---
 
-## Pre-entrega 2 — Ingesta real-time con Kinesis y Firehose
+## 1. Presentación y objetivo del proyecto
 
-### Objetivo
+El objetivo de este proyecto es implementar un sistema de procesamiento de datos en tiempo real, integrando infraestructura como código, procesamiento de eventos, almacenamiento analítico y controles de calidad de datos.
 
-Extender el entorno `dev` para recibir eventos simulados mediante **Amazon Kinesis Data Streams**, consumirlos con **Amazon Data Firehose** y persistirlos como datos crudos en **S3 Bronze**, incorporando observabilidad mediante Amazon CloudWatch.
+A lo largo de las seis preentregas fui incorporando distintos componentes de Data Engineering, desde la creación de infraestructura con Terraform hasta el procesamiento distribuido y la persistencia en un Lakehouse.
 
-### Arquitectura de ingesta
+En este proyecto final consolidé esos conocimientos en una arquitectura integrada, buscando no solamente que los datos lleguen a su destino, sino también que el sistema permita verificar su consistencia, recuperarse ante fallos y reproducir su funcionamiento desde un entorno nuevo.
 
-```mermaid
-flowchart TD
-    P[Producer Python / Boto3] -->|100 JSON / PartitionKeys variables| KDS[Kinesis Data Streams]
-    KDS -->|2 shards PROVISIONED, KMS| FH[Amazon Data Firehose]
-    FH -->|Buffer 5 MiB / 60 s| S3[S3 Data Lake - Bronze]
-    KDS --> MET[CloudWatch Metrics]
-    MET --> A1[Alarma: Read throughput exceeded]
-    MET --> A2[Alarma: Write throughput exceeded]
-    FH --> LOG[CloudWatch Logs]
-    IAM[Rol IAM de Firehose] -.-> FH
-```
+La implementación se ejecuta localmente mediante Docker Compose, LocalStack, Apache Flink, PostgreSQL, Apache Iceberg y DuckDB. También incluye las definiciones de infraestructura necesarias para una futura migración hacia servicios administrados de AWS, validadas mediante Terraform sin desplegar recursos reales durante el Capstone.
 
-El servicio Firehose entrega en **near real-time**: el intervalo de buffering es una configuración de entrega, no una garantía de latencia exacta.
+El proyecto contempla tres recorridos independientes de los eventos:
 
-### Componentes implementados
+- Una rama de almacenamiento de datos crudos mediante Firehose y S3 Bronze.
+- Una rama de procesamiento histórico mediante Flink y Apache Iceberg.
+- Una rama de consulta analítica de datos recientes mediante PostgreSQL y vistas materializadas.
 
-| Componente | Configuración |
-|---|---|
-| Kinesis Data Stream | `data-engineering-dev-ingestion`, modo `PROVISIONED`, **2 shards**, cifrado KMS y retención de 24 horas |
-| Firehose Delivery Stream | `data-engineering-dev-firehose`, fuente Kinesis, destino S3 `extended_s3` |
-| Buffer Firehose | **5 MiB / 60 segundos** |
-| Zona Bronze | `bronze/ingesta/year=YYYY/month=MM/day=DD/` (fecha de entrega) |
-| IAM | Rol y política de permisos para Firehose: lectura de Kinesis, escritura S3 y logs |
-| Observabilidad | CloudWatch Logs y alarmas `ReadProvisionedThroughputExceeded` / `WriteProvisionedThroughputExceeded` |
-| Productor | `scripts/producer_kinesis.py` con Boto3, eventos JSON y claves de partición UUID |
+DuckDB permite consultar y conciliar los resultados de las dos ramas analíticas, verificando la integridad de los datos procesados dentro del alcance de las pruebas realizadas.
 
-El número de shards se eligió para una carga hipotética de aproximadamente **2 MiB/s de escritura**, considerando hasta **1 MiB/s por shard** y una distribución adecuada de claves. La prueba real de 100 eventos no representa una prueba de carga de 2 MiB/s.
+Cada componente se documenta con el mismo criterio: qué se implementó, por qué se eligió esa solución, cómo funciona, qué se validó y qué limitaciones conserva.
 
-### Estructura relevante del repositorio
+## 2. Alcance y resultados principales
 
-```text
-modules/
-  network/
-  storage/
-  identity/
-  kinesis/
-    main.tf
-    variables.tf
-    outputs.tf
-    iam.tf
-    firehose.tf
-    cloudwatch.tf
-    alarms.tf
-environments/
-  dev/
-scripts/
-  producer_kinesis.py
-evidencias/
-  preentrega-02/
-requirements.txt
-README.md
-```
+**Qué incluye.**
 
-El entorno virtual `.venv/`, los planes binarios `tfplan` y los archivos crudos descargados en `evidencias/bronze/` se excluyen del control de versiones.
+- Infraestructura local con Terraform (módulos y backend remoto S3 en LocalStack): red, IAM, S3, Kinesis con dos shards y Firehose, desplegada desde cero con `tflocal apply` sobre un plan auditado.
+- Job Java de Apache Flink con contrato de eventos, watermarks por shard, deduplicación, ventanas de event time y cuarentena de tardíos e inválidos en Iceberg.
+- Consumidor continuo e idempotente hacia PostgreSQL, refresco periódico y auditado de una vista materializada, y roles de mínimo privilegio.
+- Conciliación en DuckDB entre PostgreSQL e Iceberg, contrastada con resultados esperados calculados de forma independiente.
+- Definición Terraform de la arquitectura AWS (Managed Service for Apache Flink, Glue Data Catalog, Redshift Serverless con Streaming Ingestion), validada estáticamente.
 
-### Preparación y despliegue
+**Qué no incluye.** Ningún despliegue en AWS real: la variante AWS se comprobó con `terraform validate`, sin `plan`, `apply` ni credenciales. Las métricas de latencia y rendimiento provienen del emulador y no se extrapolan a AWS.
 
-Desde la carpeta `environments/dev`:
+**Resultados principales** (corrida definitiva gen5b, desde un clon limpio; detalle en la [sección 14](#14-evidencias-y-resultados-gen5b-y-gen6)):
 
-```powershell
-terraform init
-terraform fmt -recursive
-terraform validate
-terraform plan -out=tfplan
-terraform apply tfplan
-```
+- 91 registros publicados por fases en Kinesis y 91/91 recibidos en Bronze, comparados por contenido y multiplicidad.
+- 77 transacciones válidas únicas en PostgreSQL y 7 rechazadas con su motivo; en Iceberg, 70 transacciones agregadas en 11 filas de `transaction_metrics`, 5 tardías en `late_events` y 7 inválidas en `invalid_events`.
+- 12 grupos de conciliación (ventana × tipo) en estado `OK`, con diferencia 0 en conteos e importes.
+- Recuperación automática y manual de Flink desde checkpoint, y replay idempotente del consumidor sin filas nuevas.
 
-La infraestructura se desplegó en varias ejecuciones parciales debido a restricciones y permisos del entorno de AWS. La **última ejecución** terminó con:
+**Estado técnico vigente.** Única tabla de estado del proyecto; los estados intermedios de cada etapa están en el [historial](docs/HISTORIAL_CAPSTONE.md).
 
-```text
-Apply complete! Resources: 4 added, 0 changed, 0 destroyed.
-```
-
-Este resultado corresponde únicamente a los recursos pendientes de esa última ejecución, **no** al total de recursos de la Pre-entrega 2.
-
-![Despliegue final de Terraform](evidencias/preentrega-02/01-terraform-apply.png)
-
-### Prueba de ingesta: 100 eventos
-
-Se preparó un entorno virtual y se instalaron las dependencias:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-```
-
-Con una sesión AWS autorizada, desde la raíz del repositorio se ejecutó:
-
-```powershell
-.\.venv\Scripts\python.exe .\scripts\producer_kinesis.py
-```
-
-Cada evento contiene identificador de transacción (`transaction_id`), usuario simulado, tipo de evento, importe, moneda y timestamp UTC. La **PartitionKey** utiliza un UUID distinto por transacción, evitando una clave constante que concentraría todos los registros en un solo shard.
-
-**Resultados observados:**
-
-| Indicador | Valor |
-|---|---:|
-| Registros aceptados por Kinesis | **100** |
-| Registros no enviados | **0** |
-| Registros en shard 0 | **53** |
-| Registros en shard 1 | **47** |
-
-La distribución 53/47 muestra reparto entre ambos shards en esta prueba; no garantiza que no puedan existir *hot shards* con otras cargas de trabajo.
-
-![Resultado del productor y distribución entre shards](evidencias/preentrega-02/02-producer-100-eventos.png)
-
-#### Evento individual mediante AWS CLI
-
-Además del productor en Python, un registro individual se puede enviar con AWS CLI. En PowerShell, desde la raíz del repositorio:
-
-```powershell
-'{"event_type":"prueba_cli","source":"aws_cli"}' | Set-Content -Path .\evento-prueba.json -Encoding utf8
-aws kinesis put-record `
-  --stream-name data-engineering-dev-ingestion `
-  --partition-key prueba-cli-001 `
-  --data fileb://evento-prueba.json `
-  --region us-east-1
-```
-
-Este es un **comando de referencia**, no una prueba adicional incluida en el conteo de 100 eventos. El archivo `evento-prueba.json` puede eliminarse después de realizarla.
-
-### Verificación de S3 Bronze
-
-La entrega de los registros fue verificada mediante:
-
-```powershell
-aws s3 ls s3://data-engineering-dev-047719648001/bronze/ingesta/ --recursive --region us-east-1
-```
-
-**Resultado:** Firehose generó **2 objetos** bajo `bronze/ingesta/year=2026/month=10/day=16/`, con tamaños de **9.186** y **10.383 bytes**.
-
-![Archivos generados en S3 Bronze](evidencias/preentrega-02/03-s3-bronze.png)
-
-Los objetos se descargaron localmente y se contaron las líneas de sus contenidos:
-
-```powershell
-Get-ChildItem .\evidencias\bronze -Recurse -File |
-  Get-Content |
-  Measure-Object -Line
-```
-
-**Resultado observado:** `Lines: 100`. La comparación entre el envío y el contenido persistido proporciona evidencia de una ingesta completa para esta ejecución. Este control no equivale a una validación exhaustiva de esquema o unicidad del JSON.
-
-![Conteo de 100 registros en archivos Bronze](evidencias/preentrega-02/04-validacion-100-registros.png)
-
-### Observabilidad con CloudWatch
-
-Las dos alarmas del stream se consultaron con:
-
-```powershell
-aws cloudwatch describe-alarms `
-  --alarm-name-prefix data-engineering-dev-kinesis `
-  --query "MetricAlarms[].{Nombre:AlarmName,Estado:StateValue,Metrica:MetricName}" `
-  --region us-east-1 `
-  --output table
-```
-
-Ambas se encontraron en estado **OK**:
-
-- `ReadProvisionedThroughputExceeded`
-- `WriteProvisionedThroughputExceeded`
-
-El estado `OK` indica que la condición de alarma no estaba activa en el momento de la consulta; no prueba la ausencia histórica de cualquier incidencia.
-
-![Alarmas de CloudWatch en OK](evidencias/preentrega-02/05-cloudwatch-alarmas.png)
-
-La métrica `IncomingRecords` del stream se consultó por intervalos de 60 segundos con estadística `Sum`:
-
-```powershell
-aws cloudwatch get-metric-statistics `
-  --namespace AWS/Kinesis `
-  --metric-name IncomingRecords `
-  --dimensions Name=StreamName,Value=data-engineering-dev-ingestion `
-  --start-time 2026-10-16T18:00:00Z `
-  --end-time 2026-10-16T21:00:00Z `
-  --period 60 `
-  --statistics Sum `
-  --region us-east-1 `
-  --query "sort_by(Datapoints,&Timestamp)[].{Hora:Timestamp,Registros:Sum}" `
-  --output table
-```
-
-**Resultado observado:** `IncomingRecords = 100` en el intervalo de la ejecución (16/10/2026, aproximadamente 16:20, UTC−3).
-
-![Métrica IncomingRecords con 100 registros](evidencias/preentrega-02/06-cloudwatch-incoming-records.png)
-
-### Resultado del checkpoint
-
-Se implementó y probó el recorrido **Python/Boto3 → Kinesis Data Streams → Firehose → S3 Bronze**. El productor confirmó **100 registros**, Kinesis/CloudWatch registró **100 IncomingRecords**, y se verificaron **100 líneas** en los dos archivos entregados a S3. También se validaron las dos alarmas requeridas.
-
-> **Control de costos:** los shards en modo provisionado generan costos mientras permanecen activos, aun sin tráfico. Se configuró un presupuesto mensual de AWS de **USD 5** con avisos de consumo. Un presupuesto no detiene automáticamente los cargos. Los recursos de ingesta pueden retirarse selectivamente mediante un plan de Terraform revisado, preservando la infraestructura base.
-
----
-
-## Pre-entrega 3 — Procesamiento distribuido con Kubernetes, Kafka y Spark
-
-### Objetivo
-
-Implementar una plataforma de procesamiento de eventos de sensores urbanos utilizando **Kubernetes, Apache Kafka y Apache Spark Structured Streaming**.
-
-La solución simula mediciones de sensores, las publica en un tópico Kafka con tres particiones y las procesa continuamente mediante ventanas de un minuto para obtener promedios de temperatura y calidad del aire por sensor.
-
-Esta etapa utiliza un entorno local con Docker Desktop y kind, sin desplegar nuevos recursos en AWS. Constituye un pipeline independiente de la arquitectura Kinesis → Firehose → S3 Bronze implementada en la Pre-entrega 02.
-
-### Arquitectura
-
-```mermaid
-flowchart TD
-    P["Productor Python<br/>Sensores urbanos"]
-    K["Apache Kafka<br/>urban_sensors - 3 particiones"]
-    S["Spark Structured Streaming<br/>Ventanas de 1 minuto"]
-    R["Resultados agregados<br/>Temperatura y AQI promedio"]
-
-    subgraph K8S["Kubernetes local - kind"]
-        subgraph NS["Namespace: urban-streaming"]
-            P
-            K
-            S
-        end
-    end
-
-    P -->|"Eventos JSON"| K
-    K -->|"Lectura continua"| S
-    S -->|"Promedios por sensor"| R
-```
-
-### Componentes implementados
-
-| Componente | Configuración |
-|---|---|
-| Kubernetes | Clúster local `urban-data` mediante kind |
-| Namespace | `urban-streaming` |
-| Apache Kafka | Versión 3.9.1, KRaft, un broker |
-| Tópico Kafka | `urban_sensors`, tres particiones y factor de replicación 1 |
-| Productor | Python 3.13, generación continua de eventos JSON |
-| Apache Spark | Versión 3.5.7, Structured Streaming |
-| Procesamiento | Ventanas de un minuto agrupadas por `sensor_id` |
-| ConfigMaps | Configuración externa de Kafka y Spark |
-| Kubernetes Job | Inicialización automatizada del tópico |
-
-Spark se ejecuta en modo local con dos hilos dentro de un pod Kubernetes. Esta configuración permite demostrar el procesamiento paralelo y continuo, aunque no representa un clúster Spark multinodo.
-
-
-### Requisitos previos
-
-La implementación fue desarrollada y validada en Windows 11 utilizando PowerShell.
-
-Herramientas utilizadas:
-
-| Herramienta | Versión utilizada |
-|---|---|
-| Docker Desktop | 4.99.0 |
-| Docker Engine | 29.9.3 |
-| kind | 0.33.0 |
-| Kubernetes | 1.35.0 |
-| kubectl | 1.36.1 |
-| Python | 3.13.7 |
-| Git | 2.49.0 |
-
-Se requiere Docker Desktop funcionando con el backend WSL 2, acceso a Internet para descargar las imágenes y dependencias, y recursos suficientes para ejecutar Kafka y Spark simultáneamente.
-
-El laboratorio fue validado en un equipo con aproximadamente 20 GB de RAM y 6 procesadores lógicos.
-
-### Estructura de archivos
-
-Los componentes de esta entrega se organizan de la siguiente manera:
-
-```text
-k8s/
-├── namespace.yaml
-├── kafka-configmap.yaml
-├── kafka-deployment.yaml
-├── kafka-service.yaml
-├── kafka-topic-job.yaml
-├── producer-deployment.yaml
-├── spark-configmap.yaml
-└── spark-deployment.yaml
-
-producer/
-├── Dockerfile
-├── requirements.txt
-└── producer.py
-
-spark/
-├── Dockerfile
-└── streaming_job.py
-
-evidencias/
-└── preentrega-03/
-```
-
-Los manifiestos Kubernetes, scripts y Dockerfiles están versionados directamente en el repositorio. No se incluyen imágenes Docker exportadas, entornos virtuales ni archivos temporales de Python.
-
-### Despliegue del entorno
-
-Los siguientes comandos deben ejecutarse desde PowerShell, ubicado en la raíz del repositorio.
-
-#### 1. Crear el clúster Kubernetes
-
-Con Docker Desktop en ejecución, descargar e instalar kind si todavía no está disponible.
-
-Crear el clúster local:
-
-```powershell
-kind create cluster --name urban-data --image kindest/node:v1.35.0 --wait 120s
-```
-
-Si kind no está incorporado al PATH y se instaló en la carpeta de herramientas del usuario, ejecutar:
-
-```powershell
-& "$HOME\tools\kind.exe" create cluster --name urban-data --image kindest/node:v1.35.0 --wait 120s
-```
-
-Verificar que Kubernetes esté disponible:
-
-```powershell
-kubectl config current-context
-kubectl get nodes
-```
-
-El contexto esperado es `kind-urban-data` y el nodo debe encontrarse en estado `Ready`.
-
-#### 2. Construir las imágenes Docker
-
-Construir la imagen del productor Python:
-
-```powershell
-docker build -t urban-sensors-producer:1.0 -f producer/Dockerfile producer
-```
-
-Construir la imagen de Spark:
-
-```powershell
-docker build -t urban-sensors-spark:1.0 -f spark/Dockerfile spark
-```
-
-Las imágenes se construyen localmente y no necesitan publicarse en Docker Hub.
-
-La imagen de Spark se basa en Apache Spark 3.5.7 y utiliza el conector Kafka compatible con Spark y Scala 2.12.
-
-#### 3. Cargar las imágenes en kind
-
-```powershell
-kind load docker-image urban-sensors-producer:1.0 --name urban-data
-
-kind load docker-image urban-sensors-spark:1.0 --name urban-data
-```
-
-Si kind no está disponible en el PATH, reemplazar `kind` por `& "$HOME\tools\kind.exe"`.
-
-Las imágenes se cargan directamente en el nodo de Kubernetes para que los Deployments puedan utilizarlas sin descargarlas desde un registro externo.
-
-
-#### 4. Crear el namespace y configurar Kafka
-
-Aplicar el namespace dedicado:
-
-```powershell
-kubectl apply -f k8s/namespace.yaml
-```
-
-Aplicar el ConfigMap y el Service de Kafka:
-
-```powershell
-kubectl apply -f k8s/kafka-configmap.yaml
-kubectl apply -f k8s/kafka-service.yaml
-```
-
-Desplegar el broker Kafka:
-
-```powershell
-kubectl apply -f k8s/kafka-deployment.yaml
-```
-
-Esperar a que Kubernetes confirme que el broker está listo:
-
-```powershell
-kubectl rollout status deployment/kafka -n urban-streaming --timeout=180s
-```
-
-Verificar su estado:
-
-```powershell
-kubectl get pods -n urban-streaming
-kubectl get svc -n urban-streaming
-```
-
-Kafka utiliza KRaft con un broker/controlador y el Service interno `kafka:9092`.
-
-El Service incluye `publishNotReadyAddresses: true` para permitir la comunicación del controlador KRaft durante el arranque del broker.
-
-#### 5. Crear el tópico Kafka
-
-Aplicar el Job de inicialización:
-
-```powershell
-kubectl apply -f k8s/kafka-topic-job.yaml
-```
-
-Verificar que termine correctamente:
-
-```powershell
-kubectl wait --for=condition=complete job/kafka-topic-init -n urban-streaming --timeout=180s
-```
-
-Consultar sus logs:
-
-```powershell
-kubectl logs -n urban-streaming job/kafka-topic-init
-```
-
-El Job crea el tópico `urban_sensors` si no existe, utilizando tres particiones y un factor de replicación de uno.
-
-Si el tópico ya existe, consulta su configuración. No modifica automáticamente el número de particiones de un tópico existente.
-
-#### 6. Desplegar el productor Python
-
-```powershell
-kubectl apply -f k8s/producer-deployment.yaml
-```
-
-Verificar el Deployment:
-
-```powershell
-kubectl rollout status deployment/urban-sensors-producer -n urban-streaming --timeout=180s
-```
-
-Consultar los eventos generados:
-
-```powershell
-kubectl logs -n urban-streaming deployment/urban-sensors-producer --tail=10
-```
-
-El productor simula cinco sensores urbanos y publica aproximadamente un evento JSON por segundo.
-
-Cada evento contiene:
-
-- `sensor_id`
-- `temperature`
-- `humidity`
-- `air_quality_index`
-- `timestamp`
-
-El identificador del sensor se utiliza como clave de Kafka para mantener el orden de sus eventos dentro de una misma partición.
-
-#### 7. Desplegar Spark Structured Streaming
-
-Aplicar la configuración:
-
-```powershell
-kubectl apply -f k8s/spark-configmap.yaml
-```
-
-Desplegar Spark:
-
-```powershell
-kubectl apply -f k8s/spark-deployment.yaml
-```
-
-Verificar el estado del Deployment:
-
-```powershell
-kubectl rollout status deployment/urban-sensors-spark -n urban-streaming --timeout=300s
-```
-
-Consultar los resultados del procesamiento:
-
-```powershell
-kubectl logs -n urban-streaming deployment/urban-sensors-spark --tail=80
-```
-
-Spark lee continuamente los eventos desde Kafka y realiza agregaciones por `sensor_id` en ventanas de un minuto.
-
-Se calculan:
-
-- `avg_temperature`: temperatura promedio.
-- `avg_air_quality_index`: índice promedio de calidad del aire.
-- `total_events`: cantidad de eventos agrupados.
-
-El procesamiento utiliza microbatches de 10 segundos, modo de salida `update` y un watermark de dos minutos para gestionar eventos retrasados.
-
-El conector Kafka se descarga mediante `spark-submit --packages` durante el inicio de Spark.
-
-#### 8. Verificar la plataforma completa
-
-```powershell
-kubectl get pods -n urban-streaming
-kubectl get jobs -n urban-streaming
-```
-
-El resultado esperado es:
-
-- Kafka: `1/1 Running`.
-- Productor Python: `1/1 Running`.
-- Spark: `1/1 Running`.
-- Job `kafka-topic-init`: `Complete 1/1`.
-
-También es posible comprobar la lectura directa de eventos desde Kafka:
-
-```powershell
-kubectl exec -n urban-streaming deployment/kafka -- /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server kafka:9092 --topic urban_sensors --from-beginning --max-messages 10
-```
-
-Esta prueba permite recuperar diez mensajes JSON almacenados en el tópico y confirmar el funcionamiento del flujo de ingesta.
-
-
-### Validaciones y evidencias
-
-La plataforma se desplegó y validó exitosamente el 10 de noviembre de 2026 en un clúster Kubernetes local.
-
-#### 1. Estado de los componentes
-
-Se verificaron los tres pods principales en estado `1/1 Running`:
-
-- Apache Kafka.
-- Productor Python.
-- Apache Spark Structured Streaming.
-
-![Pods de Kubernetes funcionando](evidencias/preentrega-03/01-kubernetes-pods.png)
-
-#### 2. Tópico Kafka
-
-Se comprobó que el tópico `urban_sensors` cuenta con:
-
-- Tres particiones: 0, 1 y 2.
-- Factor de replicación 1.
-- Broker 1 como líder de las tres particiones.
-
-![Tópico Kafka con tres particiones](evidencias/preentrega-03/02-kafka-particiones.png)
-
-#### 3. Envío de eventos desde Python
-
-El productor generó eventos JSON con los cinco campos solicitados y confirmó su publicación en Kafka.
-
-Los registros del productor muestran el sensor, las mediciones, el timestamp y la partición asignada.
-
-![Productor Python enviando eventos](evidencias/preentrega-03/03-productor-eventos.png)
-
-#### 4. Lectura de eventos desde Kafka
-
-Se utilizó el consumidor de consola de Kafka para recuperar diez eventos desde `urban_sensors`.
-
-La prueba finalizó con el mensaje:
-
-`Processed a total of 10 messages`
-
-![Consumidor Kafka recuperando eventos](evidencias/preentrega-03/04-kafka-consumidor.png)
-
-#### 5. Procesamiento con Spark Structured Streaming
-
-Spark leyó los eventos JSON desde Kafka y calculó agregaciones por `sensor_id` utilizando ventanas temporales de un minuto.
-
-Se observaron resultados reales con las columnas:
-
-- `window`
-- `sensor_id`
-- `avg_temperature`
-- `avg_air_quality_index`
-- `total_events`
-
-Los resultados se actualizaron entre distintos microbatches, demostrando el procesamiento continuo de los eventos.
-
-![Spark Structured Streaming calculando promedios](evidencias/preentrega-03/05-spark-streaming.png)
-
-#### 6. Inicialización automática del tópico
-
-El Job `kafka-topic-init` se ejecutó exitosamente y finalizó con:
-
-`Complete 1/1`
-
-Sus logs confirmaron la conexión con Kafka y la existencia del tópico `urban_sensors` con tres particiones.
-
-![Job de inicialización de Kafka](evidencias/preentrega-03/06-kafka-job.png)
-
-### Consideraciones técnicas y limitaciones
-
-Esta implementación está orientada al aprendizaje y a la validación funcional del procesamiento de eventos.
-
-- **Kubernetes local:** el clúster se ejecuta mediante kind sobre Docker Desktop, con un único nodo.
-- **Kafka:** utiliza un broker/controlador KRaft. Las tres particiones permiten particionamiento lógico, pero no proporcionan alta disponibilidad.
-- **Spark:** se ejecuta en modo `local[2]` dentro de un pod Kubernetes. No se implementa un clúster Spark multinodo.
-- **Almacenamiento:** Kafka y los checkpoints de Spark utilizan almacenamiento temporal. La recreación de los pods puede ocasionar pérdida de datos o estado.
-- **Seguridad:** los contenedores de aplicación se ejecutan con restricciones de privilegios. Kafka utiliza comunicación PLAINTEXT dentro del laboratorio local, por lo que esta configuración no debe exponerse directamente a redes públicas.
-- **Conector Kafka:** Spark obtiene sus dependencias mediante Maven Central durante el inicio y necesita conectividad para descargarlas.
-- **Costos:** no se desplegaron servicios AWS adicionales para esta etapa. El procesamiento utiliza recursos de la computadora local.
-
-### Limpieza del entorno local
-
-Para detener el productor sin eliminar su definición:
-
-```powershell
-kubectl scale deployment urban-sensors-producer --replicas=0 -n urban-streaming
-```
-
-Para restaurarlo posteriormente:
-
-```powershell
-kubectl scale deployment urban-sensors-producer --replicas=1 -n urban-streaming
-```
-
-Para eliminar completamente el clúster local y sus recursos:
-
-```powershell
-kind delete cluster --name urban-data
-```
-
-Si kind está instalado en la carpeta local de herramientas del usuario:
-
-```powershell
-& "$HOME\tools\kind.exe" delete cluster --name urban-data
-```
-
-**Advertencia:** eliminar el clúster destruye los recursos Kubernetes y los datos temporales asociados. No elimina los archivos del repositorio ni modifica la infraestructura AWS gestionada mediante Terraform.
-
-### Resultado de la Pre-entrega 03
-
-Se implementó y validó un pipeline funcional de eventos urbanos:
-
-**Productor Python → Apache Kafka → Apache Spark Structured Streaming**
-
-La solución recibe mediciones simuladas, las distribuye mediante un tópico de Kafka con tres particiones y calcula promedios de temperatura y calidad del aire por sensor en ventanas de un minuto.
-
-Los manifiestos Kubernetes, Dockerfiles y scripts permiten reconstruir el entorno local siguiendo los pasos documentados.
-
----
-
-## Pre-entrega 4 — Procesamiento streaming con Apache Flink en AWS
-
-### Objetivo
-
-Incorporar procesamiento *stateful* sobre los eventos de transacciones recibidos por **Amazon Kinesis Data Streams**, utilizando **Amazon Managed Service for Apache Flink** y una aplicación **PyFlink**. El ejercicio trabaja con tiempo de evento (*Event Time*), *watermarks*, ventanas temporales y *checkpoints*, manteniendo la infraestructura declarada en Terraform.
-
-Esta etapa reutiliza la ingesta de la Pre-entrega 02. A diferencia de Firehose, cuyo propósito es entregar eventos crudos a S3 Bronze, Flink procesa y agrega eventos del stream. Ambos consumidores cumplen funciones distintas.
-
-### Arquitectura
-
-```mermaid
-flowchart TD
-    P["Productor Python / Boto3<br/>90 transacciones ficticias"] --> K["Kinesis Data Streams<br/>2 shards - PROVISIONED"]
-    K --> F["Amazon Managed Service for Apache Flink<br/>PyFlink 1.20"]
-    F --> W["Event Time + watermarks<br/>Ventanas TUMBLE de 60 s"]
-    W --> A["Agregaciones por tipo<br/>COUNT / SUM / AVG"]
-    A --> O["Sink de diagnóstico<br/>conector print"]
-    K --> FH["Amazon Data Firehose"]
-    FH --> S3["Amazon S3 - Bronze"]
-    F -.-> C["CloudWatch / métricas y logs"]
-    TF["Terraform"] -.-> K
-    TF -.-> F
-    TF -.-> FH
-```
-
-**Importante:** la salida `print` es un mecanismo de diagnóstico; **no** persiste las agregaciones en S3 ni constituye una tabla analítica permanente. La escritura de resultados finales en AWS no se confirmó directamente durante esta ejecución.
-
-### Componentes implementados
-
-| Componente | Función / configuración |
-|---|---|
-| `modules/flink` | Módulo Terraform para la aplicación administrada, permisos y logging. |
-| `environments/dev` | Integración del módulo Flink con el stream Kinesis y los recursos existentes. |
-| Amazon Managed Service for Apache Flink | Aplicación `data-engineering-dev-flink`, runtime Flink 1.20, paralelismo 1 y autoescalado desactivado durante las pruebas. |
-| Kinesis Data Streams | Stream `data-engineering-dev-ingestion`, dos shards provisionados y retención de 24 horas. |
-| Artefacto de ejecución | ZIP de la aplicación PyFlink almacenado en S3 bajo `artifacts/flink/application.zip`. |
-| Productor | `scripts/producer_flink.py`, transacciones ficticias en JSON enviadas mediante Boto3. |
-| Procesamiento | Ventanas `TUMBLE` de 60 segundos por `event_type`. |
-| Métricas calculadas | Cantidad de transacciones, monto total y monto promedio (`COUNT`, `SUM`, `AVG`). |
-| Salida | Tabla `transaction_metrics` con conector `print` para diagnóstico. |
-| Tolerancia a fallos | Checkpoints habilitados, con intervalo configurado de 60 segundos. |
-| Prueba local | `flink/test_windows.py`, ejecución PyFlink en modo *batch* con validación automática. |
-
-### Lógica de procesamiento
-
-Los eventos simulados incluyen un identificador de transacción, identificador de usuario, tipo de evento (`compra`, `pago`, `devolucion`), importe, moneda y timestamp UTC.
-
-La aplicación toma el timestamp del evento para definir su tiempo de procesamiento lógico (*Event Time*) y utiliza *watermarks* para determinar el avance temporal del stream. Después agrupa los registros en ventanas no solapadas de un minuto mediante `TUMBLE` y, para cada `event_type`, calcula:
-
-- `transaction_count`: cantidad de registros en la ventana.
-- `total_amount`: suma de los importes.
-- `average_amount`: promedio de los importes.
-
-Estas agregaciones mantienen estado mientras se construye el resultado de cada ventana. El progreso observado de los *watermarks* en AWS permite confirmar que el mecanismo temporal estaba activo, aunque la captura no constituye una prueba de emisión de todas las ventanas al sink.
-
-### Pruebas y resultados
-
-#### 1. Ejecución de la aplicación administrada
-
-Se desplegó la aplicación mediante Terraform y se ejecutó temporalmente en AWS. En el Dashboard de Flink se observó el grafo de operadores, incluyendo lectura de transacciones, asignación de *watermarks* y agregaciones de ventana.
-
-La captura muestra **27 registros intermedios** en el flujo de agregación; este valor **no** debe interpretarse como el número total de eventos de entrada ni como una cantidad de resultados finales confirmados en el sink.
-
-![Grafo de procesamiento de Apache Flink](evidencias/preentrega-04/01_flink_grafo_procesamiento.png)
-
-#### 2. Checkpoints
-
-Durante la ejecución se observaron **35 checkpoints completados y 0 fallidos**. Esto verifica la ejecución del mecanismo de checkpoints durante la prueba, pero **no** implica que se haya ensayado la recuperación desde un checkpoint o ante una caída.
-
-![Checkpoints completados](evidencias/preentrega-04/02_flink_checkpoints.png)
-
-#### 3. Watermarks
-
-El Dashboard mostró avance de *watermarks* de Event Time, evidenciando progreso temporal dentro del procesamiento streaming. No se realizó una prueba específica de comportamiento con eventos tardíos o particiones inactivas.
-
-![Watermarks en Flink](evidencias/preentrega-04/03_flink_watermarks.png)
-
-#### 4. Productor de transacciones
-
-Se ejecutó `scripts/producer_flink.py` con una carga simulada de **90 transacciones**, enviada exitosamente a Kinesis. La confirmación del productor demuestra el envío aceptado, **no** que se hayan validado individualmente las 90 salidas de Flink.
-
-![Productor con 90 eventos enviados](evidencias/preentrega-04/04_productor_90_eventos.png)
-
-#### 5. Configuración del stream
-
-Se verificó en la consola AWS que `data-engineering-dev-ingestion` se encontraba **activo**, en modo **PROVISIONED**, con **2 shards** y retención de **1 día** durante la prueba.
-
-![Kinesis Data Streams activo con dos shards](evidencias/preentrega-04/05_kinesis_stream_active.png)
-
-#### 6. Validación local de las agregaciones
-
-Para comprobar los cálculos sin volver a encender recursos AWS, se ejecutó `flink/test_windows.py` en **Python 3.11.9**, con **PyFlink 1.20** y **Java 11**, en un entorno virtual separado `.venv-flink`.
-
-La prueba emplea cuatro eventos ficticios y verifica automáticamente que la consulta de ventanas de 60 segundos devuelva los siguientes resultados:
-
-| Ventana (UTC) | Tipo | Cantidad | Total | Promedio |
-|---|---|---:|---:|---:|
-| 2025-11-10 12:30–12:31 | compra | 2 | 3000.00 | 1500.00 |
-| 2025-11-10 12:30–12:31 | pago | 1 | 500.00 | 500.00 |
-| 2025-11-10 12:31–12:32 | compra | 1 | 3000.00 | 3000.00 |
-
-El script compara las filas obtenidas con las esperadas, independientemente del orden de salida. La ejecución finalizó con:
-
-```text
-PRUEBA DE AGREGACIONES SUPERADA
-Cantidad, suma y promedio correctos.
-```
-
-![Validación local de ventanas y agregaciones](evidencias/preentrega-04/06_flink_validacion_local.png)
-
-Para reproducir la prueba local, desde la raíz del repositorio y con Python 3.11 disponible:
-
-```powershell
-py -3.11 -m venv .venv-flink
-.\.venv-flink\Scripts\Activate.ps1
-python -m pip install apache-flink==1.20.3
-python .\flink\test_windows.py
-```
-
-**Alcance de la validación:** se comprobó la lógica de agregación por ventanas en modo *batch*, sobre datos conocidos. Esta prueba reproduce la lógica SQL esencial, pero **no** verifica por sí sola los *watermarks* del stream de AWS, el comportamiento ante eventos tardíos ni la escritura final de la aplicación administrada. No es una prueba automatizada de extremo a extremo del pipeline de producción.
-
-### Gestión de infraestructura y costos
-
-Toda la infraestructura de la prueba se definió mediante Terraform. Tras recopilar las evidencias, se revisó un plan de destrucción dirigido al módulo Kinesis. La revisión detectó dependencias con la aplicación Flink, por lo que se decidió retirar **también la aplicación administrada** junto con los recursos temporales de ingesta.
-
-El plan revisado incluyó **10 recursos**: ocho del módulo Kinesis/Firehose y dos del módulo Flink (aplicación y política asociada). Su aplicación terminó con:
-
-```text
-Apply complete! Resources: 0 added, 0 changed, 10 destroyed.
-```
-
-Se comprobó posteriormente que la consulta de aplicaciones Flink devolvía `[]` en `us-east-1`. Se conservaron el código fuente, las definiciones Terraform, el bucket S3 con el artefacto y la infraestructura base no incluida en el plan de limpieza.
-
-> **Precaución:** los módulos eliminados continúan declarados en los archivos `.tf`. Un futuro `terraform plan` normal puede proponer su **recreación**, con nuevos costos. Antes de ejecutar `terraform apply`, revisar siempre el plan completo y confirmar qué servicios se encenderán. Los planes binarios de Terraform y ambos entornos virtuales están excluidos por `.gitignore`.
-
-### Consideraciones y limitaciones
-
-- **Procesamiento administrado:** se observó el job ejecutándose en AWS y se registraron checkpoints y watermarks; no se comprobó una recuperación real después de un fallo.
-- **Resultados finales:** el conector `print` se usó para diagnóstico, pero no se obtuvo evidencia directa de las filas agregadas emitidas por el job AWS.
-- **Prueba local:** las cantidades, sumas y promedios se verificaron mediante PyFlink en modo batch. No sustituye una validación streaming completa.
-- **Paralelismo:** se utilizó paralelismo 1 para el laboratorio; no se evaluó escalado horizontal ni desempeño bajo carga.
-- **Persistencia analítica:** no se implementó un sink persistente para los resultados de `transaction_metrics`; S3 Bronze continúa almacenando los datos crudos mediante Firehose, no estas métricas.
-- **Costos:** los recursos de procesamiento e ingesta temporales se destruyeron al finalizar las pruebas; el resto de la infraestructura AWS debe seguir supervisándose por separado.
-
-### Resultado de la Pre-entrega 04
-
-Se implementó y ejecutó un flujo de procesamiento de eventos con **Python/Boto3 → Kinesis Data Streams → Apache Flink**, basado en Event Time, watermarks, ventanas de un minuto, agregaciones stateful y checkpoints.
-
-La prueba en AWS permitió observar el funcionamiento del job administrado; la prueba local verificó automáticamente las agregaciones de cantidades, sumas y promedios. Se documentó explícitamente el alcance de cada validación y se limpiaron con Terraform los recursos temporales para controlar costos.
-
----
-
-## Pre-entrega 05 — Lakehouse con Apache Iceberg, Flink y catálogo
-
-### Objetivo y alcance
-
-Persistir las métricas procesadas por Flink como una tabla transaccional de Apache Iceberg. El recorrido principal de este checkpoint es el **laboratorio local con LocalStack, PostgreSQL (JdbcCatalog), Flink e IcebergSink**, sin necesidad de desplegar infraestructura en una cuenta AWS. La implementación equivalente con Glue Data Catalog y Amazon S3 se conserva en la segunda parte de esta sección.
-
-### Laboratorio local — LocalStack, PostgreSQL y Apache Iceberg
-
-> **Compatibilidad con la Pre-entrega 06:** esta sección conserva los resultados históricos del 26/11. La configuración vigente de la rama `feature/redshift-analytics` se explica en la Pre-entrega 06 al final de este documento. Para un entorno nuevo utilizar las credenciales y la inicialización consolidada allí descritas; no repetir el despliegue sobre volúmenes existentes sin revisar su estado.
-
-#### Arquitectura
-
-```mermaid
-flowchart TD
-    P[Productor Python / Boto3] --> K[Kinesis - LocalStack]
-    K --> F[Apache Flink - Event Time]
-    F --> W[Ventanas de 60 s - COUNT / SUM / AVG]
-    W --> I[IcebergSink - Writer y Committer]
-    I --> S[S3 LocalStack - Parquet y metadata]
-    I --> J[JdbcCatalog - PostgreSQL]
-    J --> D[DuckDB - ubicación vigente de metadatos]
-    S --> D
-    TF[Terraform / tflocal] -.-> K
-    TF -.-> S
-    TF -.-> IAM[Roles y políticas IAM]
-```
-
-El catálogo JDBC conserva las referencias a los metadatos de la tabla; los datos, manifiestos y archivos JSON de metadatos se almacenan en S3. PostgreSQL no almacena las filas analíticas de Iceberg.
-
-#### Componentes y versiones
-
-| Componente | Configuración utilizada |
-|---|---|
-| Docker Engine / Compose | 29.9.3 / 5.7.0 |
-| LocalStack | Imagen `localstack/localstack:latest`; S3, Kinesis, IAM y STS |
-| PostgreSQL | `postgres:16-alpine`, base `lakehouse` |
-| Flink | `flink:1.20.5-scala_2.12-java11`, JobManager y TaskManager |
-| Capacidad local | Un TaskManager, dos slots; paralelismo del job y del escritor: 1 |
-| Java / Maven | Java 11 / Maven 3.9.16 |
-| Conector Kinesis | `flink-connector-aws-kinesis-streams`, versión `5.1.0-1.20` |
-| Apache Iceberg | 1.10.1; runtime para Flink 1.20, `iceberg-aws-bundle`, formato de tabla v2 |
-| PostgreSQL JDBC | 42.7.8 |
-| Hadoop Client | 3.3.6 |
-| AWS SDK | BOM 2.33.0 |
-| Terraform / tflocal | 1.16.5 / 0.27.0 |
-| Boto3 / DuckDB | 1.43.114 / 2.0.1 |
-| Warehouse | `s3://lakehouse/warehouse` |
-| Tabla | `lakehouse_db.transaction_metrics` |
-
-`tflocal` se conserva como herramienta de ejecución del laboratorio. La versión utilizada muestra un aviso de deprecación, pero completó las operaciones de esta prueba. La etiqueta `latest` de LocalStack no fija una versión inmutable de la imagen.
-
-#### Estructura de archivos
-
-```text
-app/
-├── pom.xml
-├── requirements.txt
-├── producer_local.py
-├── query_iceberg.py
-└── src/main/java/com/dataengineering/
-    └── LakehouseJob.java
-infra/
-├── main.tf
-└── .terraform.lock.hcl
-docker-compose.yml
-.env.example
-evidencias/preentrega-05/
-```
-
-La aplicación PyFlink y los módulos de AWS se mantienen en `flink/`, `modules/` y `environments/dev/`. El laboratorio utiliza un estado Terraform independiente, sin backend remoto. No se versionan `.env`, estados Terraform ni artefactos compilados.
-
-#### 1. Preparar el entorno local
-
-Los comandos se ejecutan en Windows PowerShell desde la raíz del repositorio, salvo indicación contraria. Requisitos: Docker Desktop en ejecución, Python, Java 11, Maven, Terraform y acceso a Internet para descargar imágenes y dependencias. La configuración actual requiere un token válido de LocalStack.
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r app/requirements.txt
-
-# Crear el archivo de configuración solo si todavía no existe.
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-```
-
-Completar `LOCALSTACK_AUTH_TOKEN` y las variables vigentes de `.env.example`: `POSTGRES_ADMIN_USER`, `POSTGRES_ADMIN_PASSWORD`, `CATALOG_DB_USER`, `CATALOG_DB_PASSWORD` y las credenciales de servicio de la Pre-entrega 06. `POSTGRES_DB` identifica la base `lakehouse`. No publicar el token ni las credenciales reales. Las credenciales AWS de prueba `test/test` se utilizan únicamente contra LocalStack. Las variables `POSTGRES_USER` y `POSTGRES_PASSWORD` ya no se definen en `.env`; Compose conserva esos nombres internamente en los contenedores.
-
-```powershell
-docker compose config --quiet
-docker compose up -d
-docker compose ps
-Invoke-RestMethod http://localhost:8081/overview | Select-Object taskmanagers,'slots-total','slots-available'
-tflocal --version
-```
-
-Esperar que PostgreSQL y LocalStack estén saludables y que Flink registre un TaskManager. Los puertos de acceso desde el host se limitan a `127.0.0.1`: LocalStack `4566`, PostgreSQL `5433` y Flink `8081`. Dentro de Docker, PostgreSQL escucha en `postgres:5432` y LocalStack en `localstack:4566`.
-
-**Resultado observado:** cuatro servicios operativos, un TaskManager registrado y dos slots disponibles.
-
-![Servicios locales y herramientas](evidencias/preentrega-05/11_entorno_local_lakehouse.png)
-
-#### 2. Crear la infraestructura con Terraform
-
-```powershell
-cd infra
-terraform fmt
-tflocal init
-terraform validate
-tflocal plan
-# Revisar el plan antes de confirmar la aplicación.
-tflocal apply
-cd ..
-```
-
-La siguiente descripción y el resultado de cinco recursos corresponden a la ejecución histórica de la Pre-entrega 05. Para la infraestructura vigente de la 06 seguir su sección de Terraform local. La configuración utiliza endpoints locales explícitos y credenciales ficticias. El recurso `aws_glue_catalog_database.lakehouse_db` está declarado con `count = 0` para validarlo sin intentar crear Glue en LocalStack; la definición activa de AWS se conserva en `modules/lakehouse/main.tf`.
-
-En un entorno nuevo, el plan contempla cinco recursos: bucket S3 `lakehouse`, configuración de versionado, Kinesis Data Stream `data-engineering-local-stream` (dos shards), rol IAM de Flink y política IAM asociada. Los permisos incluyen `glue:GetTable`, `glue:CreateTable`, `glue:UpdateTable`, lectura/listado de S3 y escritura de objetos restringida a `warehouse/*`, además de los permisos de lectura de Kinesis. El rol representa la configuración de ejecución para AWS; el proceso Flink local usa las credenciales ficticias de LocalStack y no asume ese rol.
-
-**Resultados observados:**
-
-```text
-Success! The configuration is valid.
-Plan: 5 to add, 0 to change, 0 to destroy.
-Apply complete! Resources: 5 added, 0 changed, 0 destroyed.
-```
-
-![Infraestructura creada mediante tflocal](evidencias/preentrega-05/12_terraform_apply_localstack.png)
-
-Verificar el versionado y el stream:
-
-```powershell
-docker compose exec -T localstack awslocal s3api get-bucket-versioning --bucket lakehouse
-docker compose exec -T localstack awslocal kinesis describe-stream-summary --stream-name data-engineering-local-stream --query 'StreamDescriptionSummary.{Status:StreamStatus,Shards:OpenShardCount}'
-```
-
-Se comprobó `Enabled` para el versionado y `ACTIVE` para Kinesis, con dos shards.
-
-![Versionado de S3 y Kinesis activo](evidencias/preentrega-05/13_s3_versionado_kinesis_activo.png)
-
-#### 3. Construir la aplicación Flink
-
-```powershell
-mvn -f app/pom.xml clean package
-```
-
-El artefacto generado es `app/target/lakehouse-local.jar`. El POM declara el runtime Iceberg compatible con Flink 1.20, `iceberg-aws-bundle`, el driver JDBC de PostgreSQL, el conector Kinesis y las dependencias de Hadoop. Maven Shade reúne las dependencias necesarias; las bibliotecas provistas por el runtime Flink se declaran con alcance `provided` cuando corresponde.
-
-Se alinearon los módulos del AWS SDK mediante el BOM 2.33.0 para resolver una incompatibilidad de carga de clases (`AWS_AUTH_SCHEME_PREFERENCE`). Se declaró explícitamente el tipo `String` de la fuente Kinesis para evitar problemas de inferencia de tipos en Flink.
-
-**Resultado observado:** `BUILD SUCCESS`. El JAR se reconstruye con el código y el POM versionados; no se publica el binario. Esta compilación se verificó en el directorio de desarrollo. No se afirma una segunda ejecución de extremo a extremo desde un clon limpio del laboratorio Java.
-
-#### 4. Configurar el catálogo JDBC y ejecutar el job
-
-La clase `LakehouseJob.java` configura `CatalogLoader.custom` con las siguientes propiedades:
-
-| Propiedad | Valor local |
-|---|---|
-| Implementación | `org.apache.iceberg.jdbc.JdbcCatalog` |
-| `uri` | `jdbc:postgresql://postgres:5432/lakehouse` |
-| `jdbc.user` | Variable interna de Flink `POSTGRES_USER`, asignada desde `CATALOG_DB_USER` |
-| `jdbc.password` | Variable interna de Flink `POSTGRES_PASSWORD`, asignada desde `CATALOG_DB_PASSWORD` |
-| `warehouse` | `s3://lakehouse/warehouse` |
-| `io-impl` | `org.apache.iceberg.aws.s3.S3FileIO` |
-| `s3.endpoint` | `http://localstack:4566` |
-| `s3.path-style-access` | `true` |
-| `client.region` | `us-east-1` |
-| `s3.access-key-id` / `s3.secret-access-key` | `test` / `test` |
-| Namespace / tabla | `lakehouse_db.transaction_metrics` |
-
-El código crea el namespace y la tabla si no existen, utilizando el esquema explícito y el particionado diario. Si la tabla ya existe, no la elimina ni recrea. En la configuración de la 06, el SQL de inicialización crea las tablas internas del catálogo JDBC y concede al usuario `lakehouse_user` los permisos necesarios; ese usuario no necesita crear objetos en `public`.
-
-Obtener el ARN del stream local, copiar el JAR e iniciar Flink:
-
-```powershell
-$streamArn = docker compose exec -T localstack env AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url=http://localhost:4566 kinesis describe-stream-summary --stream-name data-engineering-local-stream --query StreamDescriptionSummary.StreamARN --output text
-
-docker compose cp app/target/lakehouse-local.jar jobmanager:/tmp/lakehouse-local.jar
-
-docker compose exec -T jobmanager flink run -d -c com.dataengineering.LakehouseJob /tmp/lakehouse-local.jar $streamArn
-```
-
-Verificar el job `Preentrega 05 - Local Iceberg Lakehouse` en el [dashboard local de Flink](http://localhost:8081/). Esperar el estado `RUNNING` antes de enviar eventos.
-
-**Resultado observado:** el job quedó en `RUNNING` con cuatro operadores activos, incluyendo el writer, el agregador de pre-commit y el committer de Iceberg.
-
-![Grafo Flink e IcebergSink en ejecución](evidencias/preentrega-05/14_flink_local_iceberg_job_running.png)
-
-#### 5. Esquema, procesamiento y checkpointing
-
-La entrada mantiene el contrato de eventos JSON del pipeline anterior (`transaction_id`, `user_id`, `event_type`, `amount`, `currency`, `timestamp` UTC). La aplicación local extrae los campos necesarios para agrupar por tipo de evento. Utiliza Event Time, ventanas no solapadas de 60 segundos, watermarks con tolerancia de 10 segundos y detección de inactividad de 30 segundos.
-
-| Columna Iceberg | Tipo | Obligatoria |
+| Componente | Estado | Alcance de la validación |
 |---|---|---|
-| `window_start` | timestamp sin zona horaria (UTC por convención) | Sí |
-| `window_end` | timestamp sin zona horaria (UTC por convención) | Sí |
-| `event_type` | string | Sí |
-| `transaction_count` | long | Sí |
-| `total_amount` | double | No |
-| `average_amount` | double | No |
-
-Las métricas se calculan mediante agregación incremental, con `COUNT`, `SUM` y `AVG`. Los resultados se convierten a `RowData` y se escriben en Iceberg mediante la API Java explícita:
-
-```java
-IcebergSink.forRowData(metrics)
-    .tableLoader(tableLoader)
-    .writeParallelism(1)
-    .append();
-```
-
-La tabla utiliza Iceberg v2 y Parquet. Se configuran checkpoints cada 60 segundos con modo `EXACTLY_ONCE`, timeout de 120 segundos y un máximo de un checkpoint concurrente. Los checkpoints completados permiten al sink confirmar los archivos y actualizar los metadatos transaccionales. La configuración no implica que se haya ensayado recuperación ante fallos ni garantiza deduplicación entre ejecuciones independientes.
-
-#### 6. Prueba controlada de persistencia (26/11/2026)
-
-```powershell
-python app/producer_local.py
-```
-
-El productor envía cinco eventos en la misma ventana temporal, con importes conocidos, y un sexto evento en una ventana posterior para avanzar el watermark. Se usa una clave de partición constante en esta prueba controlada; los seis eventos fueron aceptados en el shard 0. Esto no representa una prueba de distribución de carga entre shards.
-
-| Tipo | Importes de la ventana | Cantidad esperada | Total esperado (ARS) | Promedio esperado (ARS) |
-|---|---|---:|---:|---:|
-| PURCHASE | 100, 200, 300 | 3 | 600,00 | 200,00 |
-| REFUND | 50, 150 | 2 | 200,00 | 100,00 |
-
-![Seis eventos enviados a Kinesis local](evidencias/preentrega-05/15_productor_kinesis_local.png)
-
-El sexto evento (`PURCHASE`, importe 10) no pertenece a la ventana evaluada. Ejecutar el productor una sola vez en un laboratorio nuevo para reproducir esta prueba. La fuente utiliza `TRIM_HORIZON`: volver a iniciar el job sin restaurar su estado puede reprocesar los eventos y generar duplicados en la tabla append-only.
-
-En la pestaña **Checkpoints** del dashboard se verificó que el checkpoint posterior a la prueba estuviera completado.
-
-| Indicador observado | Resultado |
-|---|---:|
-| Checkpoints iniciados / completados | 5 / 5 |
-| Checkpoints fallidos | 0 |
-| Último checkpoint observado | 5 |
-| Duración del último checkpoint | 491 ms |
-| Operadores confirmados | 4 de 4 |
-
-![Checkpoints completados sin fallos](evidencias/preentrega-05/16_flink_checkpoints_completados.png)
-
-Se revisaron los logs disponibles del JobManager y TaskManager:
-
-```powershell
-docker compose logs --no-color jobmanager taskmanager | Select-String -Pattern 'ConcurrentModificationException|Concurrent Modification Exception|CommitFailedException|CommitStateUnknownException'
-```
-
-La búsqueda no devolvió coincidencias durante la ejecución validada. Este resultado comprueba la ausencia observada de esos errores en la prueba con un escritor; no es una prueba de estrés con varios escritores concurrentes.
-
-#### 7. Verificar los metadatos Iceberg en S3
-
-```powershell
-docker compose exec -T localstack env AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url=http://localhost:4566 s3 ls s3://lakehouse/warehouse/ --recursive
-
-docker compose exec -T localstack env AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url=http://localhost:4566 s3 ls s3://lakehouse/warehouse/lakehouse_db/transaction_metrics/metadata/
-```
-
-Salida observada del listado de `metadata/` (líneas correspondientes a los JSON):
-
-```text
-2026-11-26 13:45:17       1135 00000-5effed8e-7fd3-430b-bf1a-499c356965f9.metadata.json
-2026-11-26 14:12:25       2267 00001-063b5ded-a510-496d-8612-20daff8616f0.metadata.json
-```
-
-También se observaron un manifiesto Avro (`-m0.avro`), una lista de manifiestos del snapshot (`snap-*.avro`) y un archivo Parquet de 1.993 bytes en `data/window_start_day=2026-11-26/`. La nueva versión de metadatos es posterior al checkpoint de la prueba. Los nombres UUID y los horarios cambiarán en una nueva ejecución.
-
-![Datos particionados y archivos de metadatos en LocalStack](evidencias/preentrega-05/17_iceberg_datos_y_metadatos_localstack.png)
-
-#### 8. Verificar el registro en PostgreSQL
-
-Los siguientes comandos de inspección utilizan el usuario interno de PostgreSQL (administrador en una instalación nueva de la 06). No son la conexión de servicio de Flink ni de DuckDB; se reservan para diagnóstico local.
-
-```powershell
-$pgUser = docker compose exec -T postgres printenv POSTGRES_USER
-
-docker compose exec -T postgres psql -U $pgUser -d lakehouse -c "SELECT table_namespace, table_name, metadata_location FROM iceberg_tables;"
-```
-
-Se obtuvo una fila con `table_namespace = lakehouse_db`, `table_name = transaction_metrics` y `metadata_location` apuntando a `s3://lakehouse/warehouse/lakehouse_db/transaction_metrics/metadata/00001-063b5ded-a510-496d-8612-20daff8616f0.metadata.json`. Esto confirma que el catálogo JDBC registra la versión actualizada de los metadatos, no solamente la existencia física de archivos.
-
-![Tabla y metadatos vigentes en PostgreSQL](evidencias/preentrega-05/18_jdbc_catalog_postgresql.png)
-
-#### 9. Consultar Iceberg mediante DuckDB
-
-Obtener la referencia vigente del catálogo y ejecutar la consulta:
-
-```powershell
-$pgUser = docker compose exec -T postgres printenv POSTGRES_USER
-$metadataLocation = docker compose exec -T postgres psql -U $pgUser -d lakehouse -At -c "SELECT metadata_location FROM iceberg_tables WHERE table_namespace = 'lakehouse_db' AND table_name = 'transaction_metrics';"
-
-python app/query_iceberg.py $metadataLocation
-```
-
-El script instala y carga las extensiones `httpfs` e `iceberg`, configura un secreto S3 de prueba limitado a `s3://lakehouse/` y consulta mediante `iceberg_scan`, respetando los metadatos y snapshots de la tabla, sin depender de un archivo Parquet seleccionado manualmente.
-
-Consulta ejecutada por el script, donde `?` recibe la ubicación vigente de metadatos:
-
-```sql
-SELECT
-    window_start,
-    window_end,
-    event_type,
-    transaction_count,
-    total_amount,
-    average_amount
-FROM iceberg_scan(?)
-ORDER BY window_start, event_type;
-```
-
-**Resultados obtenidos:**
-
-| Ventana UTC | Tipo | Cantidad | Total (ARS) | Promedio (ARS) |
-|---|---|---:|---:|---:|
-| 2026-11-26 14:09:00–14:10:00 | PURCHASE | 3 | 600,00 | 200,00 |
-| 2026-11-26 14:09:00–14:10:00 | REFUND | 2 | 200,00 | 100,00 |
-
-Los seis valores agregados coinciden con los esperados. Las dos filas corresponden a cinco eventos de la ventana cerrada; el sexto evento se utilizó para el avance temporal.
-
-![Consulta DuckDB sobre Iceberg con los resultados esperados](evidencias/preentrega-05/19_duckdb_consulta_iceberg_local.png)
-
-#### 10. Estrategia de particionado y Partition Pruning
-
-Se eligió particionado diario sobre `window_start` porque las métricas de streaming son temporales y pueden consultarse por rangos de fechas. La definición utiliza:
-
-```java
-PartitionSpec.builderFor(schema)
-    .day("window_start")
-    .build();
-```
-
-Iceberg administra esta transformación mediante **Hidden Partitioning**. El usuario consulta la columna original, sin tener que agregar manualmente una columna de fecha de partición. Por ejemplo, con la ubicación de metadatos vigente y la conexión DuckDB configurada:
-
-```sql
-SELECT *
-FROM iceberg_scan('s3://lakehouse/warehouse/lakehouse_db/transaction_metrics/metadata/00001-063b5ded-a510-496d-8612-20daff8616f0.metadata.json')
-WHERE window_start >= TIMESTAMP '2026-11-26 00:00:00'
-  AND window_start < TIMESTAMP '2026-11-27 00:00:00';
-```
-
-El motor compatible con Iceberg puede proyectar el filtro temporal sobre la especificación de particionado y utilizar los metadatos para descartar particiones o archivos irrelevantes (**Partition Pruning**). Esto reduce lecturas y puede mejorar tiempos de respuesta y costos de consultas, especialmente a mayor volumen. La granularidad diaria evita una partición por cada ventana de un minuto; su conveniencia depende del volumen real y de los patrones de consulta.
-
-La ejecución comprobó el directorio `window_start_day=2026-11-26/`. La consulta filtrada anterior es un ejemplo de referencia, no una prueba adicional de rendimiento. No se midió comparativamente el volumen leído con y sin pruning ni se evaluaron múltiples días.
-
-#### 11. JDBC Catalog frente a AWS Glue Data Catalog
-
-Ambas implementaciones conservan el mismo formato de tabla Iceberg y las referencias a los metadatos en S3. El catálogo JDBC utiliza PostgreSQL como metastore; Glue utiliza un servicio administrado por AWS.
-
-| Propiedad | Laboratorio local | AWS real |
-|---|---|---|
-| Implementación | `org.apache.iceberg.jdbc.JdbcCatalog` | `org.apache.iceberg.aws.glue.GlueCatalog` |
-| `uri` | `jdbc:postgresql://postgres:5432/lakehouse` | Eliminar |
-| `jdbc.user`, `jdbc.password` | Variables de PostgreSQL | Eliminar |
-| `warehouse` | `s3://lakehouse/warehouse` | `s3://BUCKET_DATOS/lakehouse/` |
-| `io-impl` | `org.apache.iceberg.aws.s3.S3FileIO` | Mantener |
-| `s3.endpoint` | `http://localstack:4566` | Eliminar para usar endpoints AWS |
-| `s3.path-style-access` | `true` | Eliminar para usar el comportamiento predeterminado |
-| `s3.access-key-id`, `s3.secret-access-key` | Credenciales ficticias | Eliminar; utilizar el rol IAM y la cadena de credenciales AWS |
-| `client.region` | `us-east-1` | Región del entorno AWS |
-| Consulta | DuckDB | Amazon Athena |
-
-Para migrar se debe modificar la implementación del catálogo en `CatalogLoader`, configurar la ruta del warehouse real, retirar los parámetros JDBC y las credenciales/endpoints de simulación, y autorizar el rol Flink sobre Glue y S3. También se adapta la configuración de la fuente Kinesis al ARN y las credenciales del entorno real. El esquema lógico, la transformación de particionado y la lógica de agregación pueden mantenerse; la variante AWS existente utiliza PyFlink SQL, mientras que el laboratorio local utiliza la API Java `IcebergSink`. Esta comparación no implica que se haya ejecutado el nuevo JAR Java sobre AWS.
-
-#### 12. Reproducibilidad, alcance y detención
-
-Para reproducir el laboratorio seguir las secciones 1–9 en orden. Maven reconstruye el JAR, `app/requirements.txt` registra las versiones Python utilizadas y `infra/.terraform.lock.hcl` fija los providers seleccionados. Las imágenes y extensiones requieren descarga inicial; la imagen LocalStack con etiqueta `latest` puede cambiar. El ensayo documentado no incluye recuperación ante fallos, múltiples escritores ni una prueba de carga.
-
-Para detener los contenedores conservando sus instancias y volúmenes (procedimiento adoptado en la 06):
-
-```powershell
-docker compose stop
-```
-
-Para reanudar los contenedores existentes, `docker compose start` no los recrea ni incorpora las modificaciones recientes del YAML. Verificar el estado y las credenciales antes de operar. La conservación de recursos de LocalStack depende de su mecanismo de persistencia. No se configuró almacenamiento externo de checkpoints de Flink, por lo que no debe asumirse la recuperación automática de su estado al detener o recrear contenedores. No utilizar `down -v` para una pausa. El estado local de Terraform se conserva en `infra/` y no se versiona. No se requieren operaciones sobre AWS real para ejecutar este laboratorio.
-
-**Resultado del laboratorio:** se verificó el recorrido Python/Boto3 → Kinesis LocalStack → Flink → IcebergSink Java → S3 LocalStack, con PostgreSQL como JdbcCatalog y DuckDB como motor de consulta. La prueba demostró persistencia de datos y metadatos, actualización del catálogo y consistencia de las métricas, con cinco checkpoints completados y cero fallidos en el momento de la captura.
-
----
-
-### Variante AWS — Managed Flink, Glue Data Catalog y Athena
-
-
-#### Objetivo y alcance
-
-Extender el procesamiento de la Pre-entrega 04 con una salida analítica **persistente en formato Apache Iceberg**. Las transacciones llegan como JSON a **Amazon Kinesis Data Streams** y **Amazon Managed Service for Apache Flink** calcula métricas por ventanas; el resultado se escribe **directamente desde Flink a una tabla Iceberg almacenada en S3**, cuyo catálogo se administra mediante **AWS Glue Data Catalog**.
-
-La arquitectura contempla en paralelo el camino independiente **Kinesis → Firehose → S3 Bronze** para eventos crudos durante los despliegues de streaming. **No se utiliza un trabajo Glue ETL intermedio para la escritura de las métricas**. AWS Glue cumple el papel de catálogo de metadatos; no procesa estos eventos.
-
-#### Arquitectura
-
-```mermaid
-flowchart TD
-    P["Productor Python / Boto3<br/>JSON de transacciones"] --> K["Kinesis Data Streams<br/>2 shards"]
-    K --> F["Managed Apache Flink<br/>PyFlink / Event Time"]
-    F --> W["Ventanas TUMBLE de 60 s<br/>Watermark: 10 s"]
-    W --> I["Iceberg sink<br/>COUNT / SUM / AVG"]
-    I --> S3["Amazon S3<br/>lakehouse/transaction_metrics/"]
-    I <--> G["AWS Glue Data Catalog<br/>lakehouse_db.transaction_metrics"]
-    G --> A["Amazon Athena<br/>Consulta SQL"]
-    S3 --> A
-    K --> FH["Amazon Data Firehose"]
-    FH --> B["Amazon S3 / Bronze<br/>Eventos crudos"]
-    F -.-> CW["CloudWatch Logs"]
-    TF["Terraform"] -.-> K
-    TF -.-> F
-    TF -.-> G
-```
-
-#### Componentes, configuraciones y archivos
-
-| Componente | Implementación |
-|---|---|
-| Base y catálogo | `modules/lakehouse/`: base Glue `lakehouse_db` y tabla Iceberg `transaction_metrics` |
-| Almacenamiento | S3, prefijo `lakehouse/transaction_metrics/`; datos Parquet y metadatos Iceberg |
-| Procesamiento | `flink/main.py`: fuente Kinesis, tiempo de evento, agregaciones y sink directo Iceberg |
-| Entrada | Stream `data-engineering-dev-ingestion`, modo provisionado, 2 shards |
-| Ventanas | `WINDOW_SECONDS = 60` y `WATERMARK_SECONDS = 10` |
-| Métricas | `transaction_count`, `total_amount`, `average_amount`, agrupadas por ventana y `event_type` |
-| Catálogo | Glue Catalog, integrado con Iceberg y S3 |
-| Consulta SQL | Amazon Athena, catálogo `AwsDataCatalog`, base `lakehouse_db`, workgroup `primary` |
-| Permisos de consulta | `environments/dev/athena_query_iam.tf`: política IAM administrada y asociación al grupo `data-engineering-lab` |
-| Resultados de Athena | `s3://data-engineering-dev-047719648001/athena-results/pre05/` |
-| Dependencias del JAR | Iceberg 1.10.1, Hadoop 3.3.6, conector Kinesis `5.0.0-1.20`; compilación Java 11 |
-| Empaquetado | `flink/pom.xml` → `flink/target/pyflink-dependencies.jar`; `flink/build_package.py` → `flink/application-pre05.zip` |
-| Publicación del artefacto | `environments/dev/flink_artifact.tf` → S3 `artifacts/flink/application.zip` |
-| Infraestructura | `modules/flink/`, `modules/kinesis/`, `modules/lakehouse/`, `environments/dev/` |
-| Control de costos | `environments/dev/streaming_control.tf`, variable `enable_streaming` con valor predeterminado `false` |
-| Productor y pruebas | `scripts/producer_flink.py`, `tests/test_producer_flink.py` |
-
-El esquema de entrada JSON utilizado por Flink contiene `transaction_id`, `user_id`, `event_type`, `amount`, `currency` y `timestamp`. Este último llega como texto ISO-8601 UTC y se convierte a tiempo de evento (`event_time`). La aplicación utiliza `source.init.position = LATEST`; por ello, una nueva prueba debe publicar **eventos posteriores al inicio del job**.
-
-La tabla Iceberg mantiene las columnas `window_start`, `window_end`, `event_type`, `transaction_count`, `total_amount` y `average_amount`, con archivos de datos organizados bajo particiones de `window_day`.
-
-#### Resolución de compatibilidad Java / Hadoop
-
-Durante el desarrollo se detectó un problema de carga de clases de Hadoop al inicializar Iceberg (`NoClassDefFoundError` relacionado con `org/apache/hadoop/conf/Configuration`). Se aisló la corrección en un laboratorio local y se integró finalmente en el Maven principal:
-
-- Clase Java de soporte en `flink/src/main/java/org/apache/flink/runtime/util/HadoopUtils.java`.
-- Compilación con `maven-compiler-plugin` para **Java 11** y dependencia `flink-core` con alcance `provided`.
-- Reubicación Maven Shade de `org.apache.hadoop.conf` a `shaded.org.apache.hadoop.conf`.
-- Reubicación de `org.apache.flink.runtime.util.HadoopUtils` a `shadow.org.apache.flink.runtime.util.HadoopUtils`.
-- Exclusión de `commons-cli` para evitar duplicación con el runtime.
-
-También se retiró una opción no soportada por el conector Kinesis utilizado (`scan.shard.idle.interval`), después de identificar una `ValidationException` de Flink. La aplicación pudo iniciar correctamente en AWS tras dicha corrección.
-
-**Alcance de las pruebas:** la ejecución de extremo a extremo en AWS se realizó con el paquete **experimental ya corregido**. Posteriormente, las mismas correcciones se incorporaron al `pom.xml` y al código definitivos: Maven finalizó en `BUILD SUCCESS`, se comprobaron las clases esenciales dentro del JAR, se validó la estructura e integridad del ZIP definitivo y se publicó ese ZIP en S3 mediante Terraform. **El ZIP definitivo no se volvió a ejecutar en AWS después de la consolidación**; no se afirma una segunda validación de extremo a extremo de ese artefacto.
-
-#### Construcción y verificaciones locales
-
-Requisitos: Java y Maven compatibles con Java 11, Python disponible en un entorno virtual, Terraform y AWS CLI configurados para una cuenta autorizada. Las pruebas de PyFlink se realizaron con Python 3.11, Java 11 y la rama Flink 1.20.
-
-Desde la **raíz del repositorio**, en PowerShell:
-
-```powershell
-# Compilar el JAR con la configuración principal.
-mvn -f .\flink\pom.xml -DskipTests package
-
-# Construir el ZIP: main.py + lib/pyflink-dependencies.jar.
-python .\flink\build_package.py
-
-# Comprobar las clases principales del JAR.
-jar tf .\flink\target\pyflink-dependencies.jar | Select-String -Pattern "shadow/org/apache/flink/runtime/util/HadoopUtils.class|shaded/org/apache/hadoop/conf/Configuration.class|org/apache/iceberg/flink/FlinkCatalogFactory.class|org/apache/iceberg/aws/glue/GlueCatalog.class"
-
-# Ejecutar tests sin conectar el productor a AWS.
-python -m unittest discover -s .\tests -p "test_*.py" -v
-```
-
-**Resultados verificados en el directorio de desarrollo:** `BUILD SUCCESS`, paquete ZIP con estructura/integridad/hashes correctos y **10 tests automatizados exitosos**. Las pruebas incluyen campos requeridos, tipos, rangos de importes, serialización y fecha UTC; además, casos negativos para campos faltantes, montos inválidos, tipo de evento desconocido y fechas inválidas.
-
-El archivo `flink/application-pre05.zip` se genera localmente y está excluido de Git. **Debe reconstruirse antes de `terraform validate` o `terraform plan` que lea su hash**. Los archivos experimentales y copias de seguridad no forman parte de la entrega final.
-
-#### Prueba de reproducibilidad desde un clon limpio (22/11/2026)
-
-**Resultado técnico: reconstrucción exitosa.** Se reconstruyeron el JAR y `flink/application-pre05.zip` desde un clon independiente de la rama `feature/lakehouse`, sin copiar artefactos del directorio de desarrollo. Esta prueba verifica la posibilidad de reconstruir el paquete usando los archivos versionados.
-
-**Commit de origen validado:** `1c36634` (`feat: implementar lakehouse Iceberg con Flink y Glue`). Se hizo un commit local antes del experimento para que el clon incluyera los archivos nuevos, como `flink/build_package.py`, `flink/pom.xml` y la clase Java de compatibilidad.
-
-**Requisitos:** Git, Maven, Java 11 y Python compatible con el script de empaquetado, con dependencias Maven disponibles. No se requiere Terraform, AWS ni encender Kinesis o Flink. Los comandos siguientes son para **Windows PowerShell** desde la raíz del proyecto original:
-
-```powershell
-# Crear un clon independiente desde la rama versionada.
-git clone --branch feature/lakehouse --single-branch . "..\pre05-clon-limpio"
-
-# Confirmar el commit y la ausencia de compilados en el nuevo clon.
-git -C "..\pre05-clon-limpio" log -1 --oneline
-Test-Path "..\pre05-clon-limpio\flink\target\pyflink-dependencies.jar"
-Test-Path "..\pre05-clon-limpio\flink\application-pre05.zip"
-
-# Compilar desde el clon, sin usar el JAR del repositorio original.
-mvn -f "..\pre05-clon-limpio\flink\pom.xml" -DskipTests package
-
-# Construir y validar el ZIP usando el script del propio clon.
-Push-Location "..\pre05-clon-limpio"
-python .\flink\build_package.py
-Pop-Location
-```
-
-**Evidencia real observada:** `git log` devolvió el commit `1c36634`; ambos `Test-Path` devolvieron **`False`** antes de la compilación; Maven terminó con **`BUILD SUCCESS`**; `build_package.py` informó:
-
-```text
-ZIP GENERADO CORRECTAMENTE
-ESTRUCTURA OK
-INTEGRIDAD OK
-HASHES OK
-TAMANO: 185.67 MiB
-```
-
-El paquete contiene `main.py` y `lib/pyflink-dependencies.jar` y se validó su integridad mediante el script versionado. **Alcance:** se demuestra la reproducibilidad de construcción **a partir de los archivos controlados por Git**, no un build hermético sin red ni sin caché Maven. Tampoco se afirma haber vuelto a ejecutar el paquete reconstruido en AWS; esa diferencia se documenta en las limitaciones.
-
-La captura del resultado se conserva como `evidencias/preentrega-05/10_reproducibilidad_clon_limpio.png`. También se verificó previamente en consola la ausencia del JAR y ZIP en el clon antes de la reconstrucción.
-
-#### Prueba real de extremo a extremo en AWS (19/11/2026)
-
-Se desplegaron temporalmente los recursos con Terraform, se inició Managed Flink y se enviaron **seis eventos sintéticos** a Kinesis con Boto3, distribuidos de manera explícita entre los dos shards: **tres en el shard 0 y tres en el shard 1**.
-
-Cuatro transacciones correspondían a una ventana anterior; dos eventos adicionales, con timestamps posteriores, ayudaron al avance de los watermarks. Se utilizaron los tipos `compra` y `recarga` para verificar las agrupaciones. El tipo `recarga` fue parte de esta **prueba manual**: el productor habitual `scripts/producer_flink.py` genera `compra`, `pago` y `devolucion`; durante aquella prueba esos eran los tipos de su contrato original. En la 06, el validador se amplió para admitir también `PURCHASE` y `REFUND`. El campo `event_type` del esquema de lectura de Flink admite texto y no restringe por sí mismo esos valores.
-
-**Resultados comprobados en la ventana UTC `2026-11-19 19:35:00`–`19:36:00`:**
-
-| Tipo | `transaction_count` | `total_amount` (ARS) | `average_amount` (ARS) |
-|---|---:|---:|---:|
-| `compra` | 3 | 4.500,00 | 1.500,00 |
-| `recarga` | 1 | 1.000,00 | 1.000,00 |
-
-La lectura del archivo Parquet con PyArrow confirmó estos valores. Los **dos registros** de Iceberg son **dos filas agregadas**, no dos eventos de entrada. No se verificó la persistencia de una segunda ventana para los dos eventos enviados al final.
-
-Además se verificó:
-
-- El job de Managed Flink alcanzó `RUNNING` antes del envío de eventos.
-- La tabla `lakehouse_db.transaction_metrics` estaba registrada en Glue y apuntaba a un archivo `metadata.json` de Iceberg en S3.
-- El metadato Iceberg contenía **tres snapshots**, con operación actual `append`, **dos registros**, un archivo Parquet de **1.990 bytes** y `engine-name: flink`.
-- El snapshot registró `flink.max-committed-checkpoint-id: 22`: evidencia del commit de resultados vinculado al checkpoint.
-- La aplicación fue detenida y regresó a `READY` antes de la limpieza de recursos.
-
-**Comprobaciones de consulta sin reiniciar Flink:**
-
-```powershell
-# Metadatos del catálogo (con credenciales AWS autorizadas).
-aws glue get-table --database-name lakehouse_db --name transaction_metrics --region us-east-1 --query "Table.{location:StorageDescriptor.Location,metadata:Parameters.metadata_location}" --output json
-
-# Listar archivos persistidos en S3. Sustituir BUCKET_DATOS.
-aws s3 ls "s3://BUCKET_DATOS/lakehouse/transaction_metrics/" --recursive --region us-east-1
-```
-
-Para validar los datos de una tabla Iceberg en general debe respetarse el snapshot actual y sus manifiestos; un listado de S3 por sí solo **no** identifica necesariamente los archivos vigentes cuando existen varios snapshots. En esta prueba se consultó el snapshot y se leyó el único archivo Parquet de datos localizado, concordante con el único archivo de datos del snapshot actual.
-
-#### Evidencias de la Pre-entrega 05
-
-Las capturas se ubican en `evidencias/preentrega-05/` y se presentan en el orden del flujo y las validaciones. No fue necesario recrear servicios de AWS para obtener capturas adicionales después de la limpieza.
-
-##### 1. Datos agregados escritos en Iceberg
-
-![Métricas de compra y recarga leídas del Parquet de Iceberg](evidencias/preentrega-05/01_iceberg_metricas_validadas.png)
-
-##### 2. Snapshot y checkpoint de Flink
-
-![Commit append de Flink en Iceberg, dos registros y checkpoint 22](evidencias/preentrega-05/02_iceberg_snapshot_flink.png)
-
-##### 3. Respaldo local de logs CloudWatch
-
-![Archivo de respaldo de CloudWatch guardado fuera del repositorio](evidencias/preentrega-05/03_cloudwatch_respaldo_logs.png)
-
-Se guardó una copia del registro completo de CloudWatch en una carpeta **privada fuera del repositorio**. Esa copia puede contener identificadores operativos y **no** se publica en Git. La captura demuestra la existencia del respaldo, no constituye por sí sola una prueba de ausencia de errores.
-
-##### 4. Publicación Terraform del paquete definitivo
-
-![Terraform actualizó el ZIP definitivo en S3](evidencias/preentrega-05/04_terraform_zip_definitivo_s3.png)
-
-##### 5. Terraform sin cambios con streaming desactivado
-
-![Plan Terraform sin cambios para el entorno conservado](evidencias/preentrega-05/05_terraform_no_changes_streaming_off.png)
-
-##### 6. Pruebas automáticas
-
-![Diez pruebas de esquema y validación del productor aprobadas](evidencias/preentrega-05/06_tests_productor_flink.png)
-
-##### 7. Envío a los dos shards de Kinesis
-
-![Seis eventos aceptados y distribuidos entre los dos shards](evidencias/preentrega-05/07_kinesis_eventos_dos_shards.png)
-
-##### 8. Registro de la tabla Iceberg en Glue Data Catalog
-
-![Tabla Iceberg registrada en AWS Glue](evidencias/preentrega-05/08_glue_catalog_tabla_iceberg.png)
-
-La consulta `aws glue get-table` confirmó `lakehouse_db.transaction_metrics`, tipo `ICEBERG` y ubicación de los datos en S3. Esta verificación del catálogo es independiente de la consulta posterior de filas en Athena.
-
-##### 9. Consulta SQL exitosa desde Amazon Athena (22/11/2026)
-
-![Athena consulta la tabla Iceberg y devuelve dos filas](evidencias/preentrega-05/09_athena_consulta_iceberg.png)
-
-Se ejecutó `SELECT` sobre `AwsDataCatalog.lakehouse_db.transaction_metrics` en el workgroup `primary` y se recuperaron **dos filas agregadas**: `compra` (3 transacciones, total 4.500, promedio 1.500) y `recarga` (1 transacción, total 1.000, promedio 1.000). La consola informó **Completado**, **650 ms de ejecución** y **0,36 KB analizados**. Esto valida la lectura SQL de Iceberg desde Athena mediante el catálogo Glue, sin reiniciar Kinesis ni Flink.
-
-```sql
-SELECT
-    window_start,
-    window_end,
-    event_type,
-    transaction_count,
-    total_amount,
-    average_amount
-FROM lakehouse_db.transaction_metrics
-ORDER BY window_start, event_type
-LIMIT 10;
-```
-
-El editor de Athena utilizó `s3://data-engineering-dev-047719648001/athena-results/pre05/` como ubicación de resultados. Los permisos se incorporaron mediante Terraform en `environments/dev/athena_query_iam.tf`, usando una **política IAM administrada** asociada al grupo `data-engineering-lab`: el intento inicial de crear una política *inline* adicional había superado el límite total de 5.120 caracteres de políticas inline del grupo. La solución final creó **2 recursos (política y asociación)** sin modificar ni eliminar otros recursos.
-
-##### 10. Reconstrucción del ZIP desde un clon limpio
-
-![Reconstrucción del ZIP desde clon limpio con estructura, integridad y hashes correctos](evidencias/preentrega-05/10_reproducibilidad_clon_limpio.png)
-
-**Validación exitosa el 22/11/2026:** clon de `feature/lakehouse` en carpeta independiente, commit `1c36634`, JAR y ZIP iniciales ausentes, compilación Maven exitosa y reconstrucción del ZIP de **185,67 MiB** con estructura, integridad y hashes verificados. La receta y su alcance se documentan en «Prueba de reproducibilidad desde un clon limpio».
-
-No se conserva una captura independiente del estado `RUNNING` de esta ejecución: se observó el estado por AWS CLI durante la prueba, pero no se documenta aquí como evidencia gráfica adicional.
-
-#### Operación reproducible con Terraform y control de costos
-
-La variable `enable_streaming`, definida en `environments/dev/streaming_control.tf`, tiene como valor predeterminado `false`. Por tanto, un plan normal del entorno DEV **no debe volver a crear** Kinesis o Flink. El código de ambos módulos se conserva para volver a ejecutar una prueba cuando se habiliten explícitamente.
-
-Secuencia de referencia **solo para una nueva prueba autorizada** (desde `environments/dev`, luego de construir el ZIP y autenticar AWS):
-
-```powershell
-# El despliegue crea recursos facturables: revisar el plan antes de aplicar.
-$env:TF_VAR_enable_streaming = "true"
-terraform init
-terraform validate
-terraform --% plan -out=.terraform/pre05-streaming-on.tfplan
-# Revisar los recursos del plan antes de continuar:
-terraform show -no-color ".terraform/pre05-streaming-on.tfplan"
-# Solo si la revisión es correcta:
-terraform apply ".terraform/pre05-streaming-on.tfplan"
-
-# Iniciar la aplicación desplegada sin restaurar un snapshot anterior.
-aws kinesisanalyticsv2 start-application --application-name data-engineering-dev-flink --run-configuration "ApplicationRestoreConfiguration={ApplicationRestoreType=SKIP_RESTORE_FROM_SNAPSHOT}" --region us-east-1
-```
-
-Confirmar `RUNNING` antes de enviar eventos. Los eventos deben tener timestamps UTC recientes y ser posteriores al inicio cuando la fuente utiliza `LATEST`. El productor habitual requiere credenciales/perfil autorizado y, por defecto, envía 90 transacciones; **la prueba controlada de seis eventos del 19/11 fue un envío específico de laboratorio, no una ejecución de 90 eventos del productor habitual**.
-
-Para retirar los componentes de la prueba, primero detener Managed Flink y verificar su estado `READY`. Guardar antes los registros CloudWatch que se quieran conservar. Después desactivar el streaming y generar **un plan normal** para que Terraform proponga retirar los recursos de esos módulos, revisándolo antes de aplicarlo:
-
-```powershell
-aws kinesisanalyticsv2 stop-application --application-name data-engineering-dev-flink --region us-east-1
-# Verificar posteriormente que ApplicationStatus sea READY.
-aws kinesisanalyticsv2 describe-application --application-name data-engineering-dev-flink --region us-east-1 --query "ApplicationDetail.ApplicationStatus" --output text
-
-$env:TF_VAR_enable_streaming = "false"
-terraform --% plan -out=.terraform/pre05-streaming-off.tfplan
-terraform show -no-color ".terraform/pre05-streaming-off.tfplan"
-# Aplicar solamente después de confirmar la lista de eliminaciones:
-terraform apply ".terraform/pre05-streaming-off.tfplan"
-```
-
-En la ejecución documentada, antes de incorporar el interruptor, se revisó y aplicó un plan de limpieza selectiva de los módulos Flink y Kinesis: **13 recursos destruidos, 0 agregados y 0 modificados**. El control posterior mediante `terraform state list` confirmó que esos módulos ya no tenían recursos en el estado. El catálogo Glue, los datos Iceberg en S3 y la infraestructura base se conservaron. Posteriormente se publicó el **ZIP definitivo** en S3 con `0 added, 1 changed, 0 destroyed` y el plan final confirmó **`No changes`** con el streaming desactivado.
-
-> **Costos y seguridad:** Kinesis provisionado y Managed Flink pueden generar cargos incluso con tráfico bajo. La limpieza de estos módulos no garantiza una cuenta sin costos: S3, logs, claves KMS administradas por el cliente u otros recursos conservados podrían facturar por separado. Revisar AWS Billing al concluir el proyecto. Mantener permisos IAM en Terraform, usar datos ficticios y no incorporar credenciales ni logs completos al repositorio.
-
-#### Consideraciones, limitaciones y evolución
-
-- **Resultado E2E:** se verificó una ventana con dos filas agregadas; no se ensayaron cargas elevadas ni múltiples días de operación.
-- **Artefacto final:** el ZIP definitivo quedó compilado, verificado y publicado, pero no se volvió a ejecutar en AWS tras la consolidación del experimento. La ejecución AWS corresponde al paquete experimental corregido.
-- **Watermarks y shards inactivos:** el conector Kinesis no aceptó la opción de inactividad que se había usado inicialmente; quedan pendientes pruebas específicas de particiones o shards inactivos y eventos tardíos.
-- **Tolerancia a fallos:** se observaron commits vinculados a checkpoints, pero no se ensayó recuperación del job después de un fallo ni restauración desde snapshot.
-- **Pruebas:** los 10 tests automatizados validan el productor y su esquema, pero no sustituyen una prueba E2E automatizada con infraestructura AWS desplegada.
-- **Lectura en el experimento previo de compatibilidad AWS:** ese laboratorio Docker permitió escribir Iceberg; la lectura SQL con Flink en ese laboratorio presentó un error de deserialización de lambda y no se considera validada. La comprobación de los valores de ese experimento se realizó leyendo Parquet mediante PyArrow. El laboratorio JDBC de esta entrega se validó posteriormente mediante DuckDB, como se documenta en la primera parte de la sección.
-- **Gobernanza:** conviene evolucionar hacia contratos de esquema versionados, validación de compatibilidad y controles de calidad de datos antes de uso productivo.
-- **Escalabilidad:** se utilizó paralelismo 1 y una carga pequeña; no se midieron tasas sostenidas, límites del conector ni costes por volumen.
-- **Repositorio y reproducibilidad:** los ZIP, artefactos Maven, cachés y respaldos experimentales se excluyen del control de versiones; `flink/application-pre05.zip` debe generarse antes del despliegue. Se verificó una reconstrucción desde un clon limpio de `feature/lakehouse` con el commit `1c36634`. La verificación no incluye repetir la ejecución AWS con ese ZIP.
-
-#### Resultado de la variante AWS
-
-Se implementó y verificó el recorrido **Python/Boto3 → Kinesis Data Streams → Managed Apache Flink → Apache Iceberg en S3 → Amazon Athena**, con **AWS Glue Data Catalog** como catálogo de la tabla. La prueba confirmó el procesamiento de eventos y la escritura de dos filas agregadas con cantidad, suma y promedio correctos, respaldadas por metadatos Iceberg con `append`, motor `flink` y checkpoint 22.
-
-La consulta SQL de Athena también recuperó las dos filas esperadas. Las correcciones de compatibilidad se incorporaron al proyecto definitivo y se validaron localmente; el artefacto resultante quedó publicado en S3. Se **reconstruyó satisfactoriamente desde un clon limpio** de la rama `feature/lakehouse`, con validación de estructura, integridad y hashes. El entorno permanece con streaming desactivado por defecto, con su infraestructura de prueba eliminada y los datos analíticos preservados.
-
-### Resultado de la Pre-entrega 05
-
-El proyecto conserva dos variantes de persistencia Iceberg: el laboratorio local con JdbcCatalog sobre PostgreSQL y escritura explícita mediante IcebergSink Java, y la implementación AWS con Glue Data Catalog y PyFlink SQL. Ambas cuentan con pruebas funcionales documentadas de agregación y consulta. La ejecución local del 26/11/2026 verificó todos los componentes del recorrido con datos ficticios, sin volver a desplegar servicios en AWS.
-
----
-
-## Pre-entrega 06 — Analítica en tiempo real con PostgreSQL, DuckDB y Redshift Serverless
-
-### Objetivo y alcance
-
-Extender el Lakehouse de la Pre-entrega 05 con un segundo recorrido de los eventos de Kinesis, destinado a la consulta de datos recientes. El laboratorio utiliza **LocalStack, PostgreSQL y DuckDB**: la rama caliente recibe los eventos directamente desde Kinesis, sin pasar por S3, y la rama histórica conserva las agregaciones de Flink en Iceberg. DuckDB consulta ambas fuentes en una misma sesión y compara los resultados de una ventana cerrada.
-
-La variante AWS de esta etapa incorpora las definiciones de **Redshift Serverless e IAM mediante Terraform**. Se realizó únicamente validación estática del entorno AWS, sin desplegar Redshift ni ejecutar streaming ingestion real. Las pruebas locales se efectuaron los días 29 y 30/11/2026.
-
-### Arquitectura integrada
+| Infraestructura local (Terraform, LocalStack) | ✅ Validado | Bootstrap 4/4 y modular 25/25 con `tflocal apply` literal del plan auditado; idempotencia 0 cambios (gen5b y gen6) |
+| Rama cruda (Firehose → Bronze) | ✅ Validado | 91/91 en gen5b; 10/10 en gen6 con `scripts/verify_bronze.py` |
+| Rama histórica (Flink → Iceberg) | ✅ Validado | Contrato, deduplicación, ventanas, tardíos e inválidos con eventos reales; checkpoints sin fallos |
+| Rama analítica (consumidor → PostgreSQL → vista) | ✅ Validado | Ingesta, rechazados, refresco posterior a nuevas filas, roles efectivos |
+| Conciliación DuckDB | ✅ Validado | 12 grupos OK; casos negativos `MISMATCH` sobre datos reales; `SPLIT` cubierto por pruebas |
+| Recuperación y replay | ✅ Validado | Flink: falla del TaskManager y restauración manual; consumidor: replay de ambos shards |
+| Observabilidad | ✅ Validado | Lag de ingesta por evento, atraso por shard, checkpoints y frescura de la vista |
+| Reproducibilidad desde clon limpio | ✅ Validado | gen5b (corrida definitiva) y gen6 (procedimiento versionado con un lote de humo de 10 registros); alcance en la sección 14.1 |
+| Arquitectura AWS | ✅ Validación estática | `terraform fmt`, `init -backend=false` y `validate`; sin plan ni apply |
+| DAAT | ✅ Redactado | Se entrega como PDF separado del repositorio (`Gabriela_Baruzzo_Capstone_RealTime.pdf`). |
+| Auditoría de secretos | ✅ Realizada | Auditoría del árbol vigente y del historial sin hallazgos de credenciales reales. |
+
+## 3. Arquitectura local
 
 ```mermaid
 flowchart LR
-    P[Productor Python / Boto3] --> K[Kinesis LocalStack - 2 shards]
-    subgraph H[ Rama histórica ]
-        F[Flink Java - Event Time] --> I[IcebergSink - ventanas de 60 s]
-        I --> S[S3 LocalStack - Parquet y metadata]
-        I --> C[PostgreSQL - JdbcCatalog]
+    P["Productor<br/>capstone_producer.py"] --> K["Kinesis (LocalStack)<br/>2 shards, retención 24 h"]
+
+    subgraph RC ["Rama cruda"]
+        FH["Firehose"] --> B["S3 lakehouse<br/>bronze/ingesta/"]
     end
-    subgraph R[ Rama caliente ]
-        B[Consumidor Python / Boto3] --> T[PostgreSQL - RAW JSONB]
-        B --> CP[Checkpoints por shard]
-        T --> M[Vista materializada analytics.mv_transactions]
-        RF[Refresco periódico - 60 s] -.-> M
+
+    subgraph RH ["Rama histórica"]
+        FL["Flink 1.20<br/>contrato, deduplicación,<br/>ventanas de event time"] --> TM["Iceberg<br/>transaction_metrics"]
+        FL --> LE["Iceberg<br/>late_events"]
+        FL --> IE["Iceberg<br/>invalid_events"]
+        FL -.->|catálogo JDBC| CAT["PostgreSQL<br/>iceberg_tables"]
     end
-    K --> F
-    K --> B
-    C --> D[DuckDB - JOIN por ventana y tipo]
-    S --> D
-    M --> D
-    TF[Terraform local - infra/] -.-> K
-    TF -.-> S
-    AWS[Terraform AWS - Redshift Serverless e IAM] -.-> V[Validación estática - sin despliegue]
+
+    subgraph RA ["Rama analítica"]
+        C["ingest-consumer"] --> KE["kinesis_events<br/>kinesis_rejected_events"]
+        KE --> MV["mv_transactions"]
+        R["mv-refresh"] -.->|REFRESH CONCURRENTLY| MV
+    end
+
+    K --> FH
+    K --> FL
+    K --> C
+    TM --> D["DuckDB<br/>reconcile_batch.py"]
+    LE --> D
+    MV --> D
 ```
 
-Los checkpoints de Flink y los del consumidor PostgreSQL son mecanismos independientes: los primeros coordinan el estado del procesamiento y los commits de Iceberg; los segundos registran el progreso confirmado de lectura de cada shard. La integración compara agregados de ambas ramas, no combina eventos RAW con filas históricas como si tuvieran la misma granularidad.
+**Qué es.** Un mismo stream de Kinesis alimenta tres lectores independientes. Cada uno mantiene su propia posición por shard, de modo que el atraso o la falla de una rama no detiene a las otras.
 
-### Componentes y versiones
+Esa independencia es de **posiciones de consumo**, no de recursos: las tres ramas leen sin Enhanced Fan-Out y comparten la capacidad de lectura de cada shard. Una rama que lee con mucha frecuencia puede provocar limitaciones de cupo en las demás (sección 12.1).
 
-| Componente | Configuración de la 06 |
+**Por qué tres ramas.**
+
+- **Bronze** conserva el payload original sin transformar: es la referencia para auditar lo que efectivamente se publicó.
+- **Flink + Iceberg** produce métricas por ventana de event time, con semántica temporal explícita, estado recuperable y tablas versionadas por snapshots.
+- **PostgreSQL** ofrece consulta inmediata de eventos individuales y de una vista agregada; es el equivalente local de Redshift Streaming Ingestion.
+
+**Cómo se relacionan.** DuckDB lee en la misma sesión la vista de PostgreSQL y las tablas Iceberg, y comprueba que ambas ramas representen las mismas transacciones, distinguiendo tardíos y rechazados.
+
+**Servicios Docker Compose** (`docker-compose.yml`):
+
+| Servicio | Imagen | Función |
+|---|---|---|
+| `localstack` | `localstack/localstack` fijada por digest | Emulación de S3, Kinesis, Firehose, IAM, STS, red; `PERSISTENCE=0` |
+| `postgres` | `postgres:16-alpine` fijada por digest (16.16) | Base `lakehouse`: esquema `analytics`, catálogo JDBC de Iceberg, roles |
+| `checkpoint-init` | `flink:1.20.5-scala_2.12-java11` | Prepara permisos del volumen de checkpoints y termina |
+| `jobmanager`, `taskmanager` | `data-engineering-capstone-flink:1.20.5-pg42.7.8` (`docker/flink/Dockerfile`) | Clúster de sesión Flink con el driver JDBC en `/opt/flink/lib` |
+| `ingest-consumer`, `mv-refresh` (perfil `pipeline`) | `data-engineering-capstone-pipeline:py3.13.7-r1` (`docker/pipeline/Dockerfile`) | Consumidor continuo y refresco periódico de la vista |
+
+Los puertos publicados (LocalStack, PostgreSQL, Flink UI) y el nombre del proyecto Compose se definen por laboratorio, siempre sobre `127.0.0.1`. Dentro de la red de Compose los servicios usan `http://localstack:4566` y `postgres:5432`.
+
+## 4. Tecnologías y responsabilidades
+
+| Tecnología | Versión verificada | Responsabilidad |
+|---|---|---|
+| Terraform / tflocal | 1.16.5 / 0.27.0 (proveedor AWS 6.68.0) | Infraestructura como código; `tflocal` aplica contra LocalStack |
+| Docker Desktop / Compose v2 | 29.9.3 / 5.7.0 | Orquestación de los servicios locales |
+| LocalStack | Imagen fijada por digest | Emulación de servicios AWS |
+| Amazon Kinesis Data Streams (emulado) | — | Distribución de eventos, 2 shards |
+| Amazon Data Firehose (emulado) | — | Persistencia de datos crudos en Bronze |
+| Apache Flink | 1.20.5, Java 11.0.33, Maven 3.9.16 | Procesamiento streaming con event time |
+| Conector Kinesis para Flink | 5.1.0-1.20 | Fuente `KinesisStreamsSource` con watermarks por shard |
+| Apache Iceberg | 1.10.1 | Tablas históricas versionadas sobre S3 |
+| PostgreSQL | 16.16 | Rama analítica y catálogo JDBC de Iceberg |
+| Python | 3.13.7 (boto3, psycopg 3) | Productor, consumidor, refresco y herramientas de verificación |
+| DuckDB | 2.0.1 | Consulta integrada y conciliación |
+
+Las versiones son las registradas en las corridas de diciembre de 2026; las dependencias Python están fijadas en `requirements.txt`, `app/requirements.txt` y `requirements-dev.txt`, y las de Java en `flink-app/pom.xml`.
+
+## 5. Arquitectura propuesta en AWS
+
+**Qué.** La misma lógica de negocio, desplegada sobre servicios administrados. Terraform define los recursos en `terraform/environments/dev` y los módulos de `terraform/modules/`.
+
+| Componente local | Equivalente en AWS | Cambios principales |
+|---|---|---|
+| Kinesis en LocalStack | Kinesis Data Streams (2 shards) | Sin endpoints; credenciales del rol de cada servicio |
+| Firehose en LocalStack | Amazon Data Firehose | Prefijo Bronze con fecha estilo Hive (`firehose_hive_date_prefix`) |
+| S3 en LocalStack | Amazon S3 versionado | Bucket por cuenta, cifrado y bloqueo público |
+| Flink en contenedores | Managed Service for Apache Flink (`FLINK-1_20`) | Mismo JAR; configuración por propiedades de runtime |
+| Catálogo JDBC de Iceberg | AWS Glue Data Catalog | `GlueCatalog` y `S3FileIO`; sin driver JDBC |
+| Consumidor Python + PostgreSQL | Redshift Serverless con Streaming Ingestion | Vista materializada sobre el stream con refresco automático |
+
+**Un solo job, dos modos.** `RuntimeConfig.java` selecciona el modo sin cambiar la lógica de negocio (contrato, deduplicación, ventanas, métricas y cuarentena):
+
+| | LOCAL | AWS |
+|---|---|---|
+| Activación | Argumento: ARN del stream | Sin argumentos; `LakehouseConfig.runtime.mode = aws` |
+| Configuración | Variables de entorno de Compose | `KinesisAnalyticsRuntime.getApplicationProperties()`: grupos `LakehouseConfig`, `InputStream0` y `JobSettings` |
+| Catálogo y almacenamiento | JDBC en PostgreSQL; S3 de LocalStack con credenciales ficticias | Glue; Amazon S3 con el rol de ejecución, región parametrizada |
+| Paralelismo y checkpoints | Por código (`FLINK_*`) | Por el servicio (`parallelism_configuration`, checkpoints de 60 s) |
+| Rechazos | Endpoint externo, catálogo distinto de `jdbc`, entorno incompleto | Señales del laboratorio (endpoints, `localhost`, credenciales o JDBC, cuenta de LocalStack), región inconsistente, catálogo distinto de `glue` |
+
+El artefacto es el mismo uber JAR de Maven, con la biblioteca `aws-kinesisanalytics-runtime` 1.2.0. Su publicación en S3 como `artifacts/flink/lakehouse-capstone.jar` está **declarada** en `terraform/environments/dev/flink_artifact.tf` (`aws_s3_object`), pero no se ejecutó durante el Capstone: requiere un `apply` en AWS, fuera del alcance del proyecto. Glue declara `transaction_metrics`; `late_events` e `invalid_events` las crea el job (`glue:CreateTable` acotado y escritura S3 en `lakehouse/*`).
+
+Redshift Serverless usa dos subredes privadas en dos zonas de disponibilidad con Enhanced VPC Routing deshabilitado, que es lo que exige la [documentación de AWS](https://docs.aws.amazon.com/redshift/latest/mgmt/serverless-usage-considerations.html) sin EVR.
+
+**Backend Terraform.** El entorno AWS usa configuración parcial: la plantilla `terraform/environments/dev/backend.dev.hcl.example` se copia como `backend.dev.hcl` (no versionado) con el bucket y la región del bootstrap, sin identificadores de cuenta en el código. Conserva el bloqueo histórico con DynamoDB (deprecado); el entorno local usa bloqueo nativo de S3 (`use_lockfile`). El Capstone **no** inicializa ese backend ni opera contra AWS: la validación se describe en la [sección 15](#15-validación-declarativa-de-aws) y el plan de migración se desarrolla en el DAAT.
+
+## 6. Estructura del repositorio
+
+| Ruta | Contenido |
 |---|---|
-| Docker Compose | Proyecto `data-engineering-pre05`, reutilizado de la 05; servicios `localstack`, `postgres`, `jobmanager`, `taskmanager` |
-| LocalStack | Imagen `localstack/localstack:latest` heredada; endpoint del host `http://127.0.0.1:4566` |
-| Kinesis | `data-engineering-local-stream`, `us-east-1`, modo PROVISIONED, dos shards |
-| S3 | Bucket `lakehouse`, versionado habilitado; warehouse `s3://lakehouse/warehouse` |
-| PostgreSQL | 16.16, base `lakehouse`, esquema `analytics`, puerto host 5433 y puerto interno 5432 |
-| Flink / Java | Flink 1.20.5, Java 11; JAR reconstruido con Maven |
-| Iceberg | 1.10.1, tabla `lakehouse_db.transaction_metrics`, catálogo `jdbc_catalog`, formato v2, Parquet y particionado diario |
-| Procesamiento | Ventanas de 60 s, watermarks de 10 s, checkpoints EXACTLY_ONCE cada 60 s |
-| Python | Boto3 1.43.114, botocore 1.43.114, psycopg 3.3.9 y python-dotenv 1.2.4, según `requirements.txt` |
-| DuckDB | Extensiones `postgres`, `httpfs`, `iceberg`; dependencias de `app/requirements.txt` |
-| Terraform AWS | Provider AWS 6.68.0 observado en la validación del entorno `dev` |
+| `docker-compose.yml` | Servicios locales y perfil `pipeline` |
+| `.env.example` | Plantilla de configuración sin secretos |
+| `terraform/bootstrap/` | Bucket del backend remoto (`local/` para LocalStack, `backend/` para AWS) |
+| `terraform/environments/local/`, `terraform/environments/dev/` | Composición del laboratorio y de AWS |
+| `terraform/modules/` | Módulos `network`, `identity`, `storage`, `kinesis`, `flink`, `lakehouse`, `redshift` |
+| `flink-app/` | Job Java (`LakehouseJob`, `RuntimeConfig`, `EventContract`, `JobSettings`, `Quarantine`) y pruebas JUnit |
+| `ingest-consumer/consumer_kinesis_postgres.py` | Consumidor continuo Kinesis → PostgreSQL |
+| `producer/capstone_producer.py` | Productor del Capstone (solo LocalStack, lotes con huella) |
+| `producer/producer_flink.py` | Generador y validador históricos; su publicación está deshabilitada |
+| `common/event_contract.py` | Contrato de eventos en Python, equivalente a `EventContract.java` |
+| `app/reconcile_batch.py` | Conciliación DuckDB entre PostgreSQL e Iceberg |
+| `scripts/` | Sesión, bootstrap, despliegue y submit (PowerShell); refresco de la vista, esperados independientes, publicación de manifiestos, verificación de Bronze y replay (Python) |
+| `sql/preentrega06.sql`, `sql/migrations/` | Esquema `analytics`, roles, vista materializada y migraciones del Capstone |
+| `sql/iceberg/` | DDL de referencia de las tablas Iceberg |
+| `sql/validation/` | Consultas de validación (`reconcile_batch.sql` es la vigente) |
+| `docker/` | Imágenes de Flink y del perfil `pipeline` |
+| `tests/` | Pruebas Python, fixture compartida del contrato y pruebas de los scripts PowerShell |
+| `evidencias/proyecto-final/` | Capturas obligatorias 06a–06d y JSON de la conciliación capturada |
+| `evidencias/preentrega-0*/` | Evidencias de las pre-entregas |
+| `legacy/` | Implementaciones históricas (PyFlink, Kafka/Spark en Kubernetes, productores y consultas con puertos fijos) |
+| `docs/HISTORIAL_CAPSTONE.md` | Desarrollo cronológico del Capstone |
 
-### Estructura relevante del repositorio
+**Componentes históricos.** `legacy/` conserva el código de las pre-entregas con fines de trazabilidad; no forma parte del pipeline vigente. Las consultas `legacy/app/query_iceberg.py` y `legacy/app/query_integrated.py`, el productor `legacy/producer/producer_local_test.py` y `legacy/tools/producer_lakehouse_fixed_shard.py` tenían el endpoint 4566 o puertos fijos; sus reemplazos son `app/reconcile_batch.py` y `producer/capstone_producer.py` (`--partition-key fixed` para concentrar un lote en un shard). `producer/producer_flink.py` publicaba en la Pre-entrega 04 en un stream de AWS real; hoy conserva solo `generate_event` y `validate_event` (usados por `scripts/verify_failure_recovery.py` y por sus pruebas) y su ejecución directa termina antes de crear un cliente AWS.
+
+## 7. Requisitos previos
+
+| Herramienta | Versión | Notas |
+|---|---|---|
+| Windows con PowerShell 5.1 | — | Los scripts se probaron con Windows PowerShell 5.1 |
+| Docker Desktop | Compose v2 | Daemon en ejecución |
+| Python | 3.13 (lanzador `py`) | Entorno virtual propio del clon |
+| Java / Maven | 11 / 3.9 | Compilación del job |
+| Terraform | 1.16.x | `tflocal` se instala con `requirements-dev.txt` |
+| Git | — | Clon del repositorio |
+| Token de LocalStack | Personal | Cada evaluador lo obtiene en su cuenta de LocalStack; no se versiona, no se imprime y no se incluye en evidencias |
+
+**Reglas de operación en PowerShell 5.1.**
+
+- No redirigir stderr de los scripts ni de las herramientas (`2>&1`, `*>`): PowerShell 5.1 convierte en error terminante el banner de `tflocal` y el progreso de Docker.
+- Si se necesita capturar la salida de Compose, envolver toda la invocación en `cmd /c "docker compose ... 2>&1"`.
+- `Initialize-CapstoneSession.ps1` configura **solo la sesión actual**: invocarlo con punto (`. .\scripts\...`) y ejecutar el resto de los pasos en la misma ventana.
+- No mostrar el `.env` ni ejecutar `docker compose config` sin `--quiet`: imprimiría secretos interpolados.
+
+## 8. Configuración del entorno
+
+### 8.1 Laboratorio, proyecto y puertos
+
+Cada laboratorio es un proyecto Docker Compose independiente (nombre, volúmenes, red y puertos propios) con un directorio privado de ejecución en `%LOCALAPPDATA%\DataEngineering\capstone-runs\<proyecto>`, fuera del repositorio, donde los scripts guardan estados y planes Terraform, configuración de backend y registros de submit.
+
+LocalStack se ejecuta con `PERSISTENCE=0`. Por eso un laboratorio no se reinicia para seguir trabajando: cada ejecución usa un **nombre de proyecto nuevo** y puertos libres, sin reutilizar estados, catálogos JDBC ni checkpoints de ejecuciones anteriores. `Start-CapstoneBootstrap.ps1` rechaza un proyecto que ya tenga directorio de ejecución.
+
+### 8.2 Archivo `.env`
+
+Copiar `.env.example` a `.env` (está en `.gitignore`) y completar:
+
+| Variable | Valor |
+|---|---|
+| `LOCALSTACK_AUTH_TOKEN` | Token personal de LocalStack |
+| `POSTGRES_ADMIN_PASSWORD`, `CATALOG_DB_PASSWORD`, `INGESTION_DB_PASSWORD`, `MV_REFRESH_DB_PASSWORD`, `DUCKDB_DB_PASSWORD` | Contraseñas nuevas y distintas (las plantillas usan `REEMPLAZAR…` y, en `DUCKDB_DB_PASSWORD`, `CHANGE_ME`) |
+| `INGESTION_DB_PORT`, `DUCKDB_DB_PORT` | Puerto PostgreSQL publicado del laboratorio |
+| `KINESIS_ENDPOINT_URL` | `http://127.0.0.1:<puerto LocalStack>` |
+
+El resto de las variables tiene valores por defecto coherentes con la infraestructura local: base `lakehouse`, stream `data-engineering-local-stream`, warehouse `s3://lakehouse/warehouse`, catálogo `jdbc_catalog`, base Iceberg `lakehouse_db`, roles de aplicación y paralelismo 1. Las variables `FLINK_*` comentadas permiten ajustar ventanas, watermark, idleness, TTL y checkpoints (ver la [sección 10](#10-procesamiento-y-contrato-de-eventos)).
+
+Los puertos publicados (`LOCALSTACK_PORT`, `POSTGRES_HOST_PORT`, `FLINK_UI_PORT`) y `COMPOSE_PROJECT_NAME` no se escriben en `.env`: los fija `Initialize-CapstoneSession.ps1` en la sesión.
+
+### 8.3 Sesión del laboratorio
+
+`scripts/Initialize-CapstoneSession.ps1` configura solo variables de la sesión: credenciales ficticias `test`, región `us-east-1`, endpoints `http://127.0.0.1:<puerto>`, nombre del proyecto Compose y puertos. Deshabilita la metadata EC2, FIPS y dualstack, y retira perfiles y endpoints AWS heredados. No inicia servicios ni ejecuta Terraform.
+
+### 8.4 Nombres configurables y constantes
+
+| Tipo | Ejemplos | Dónde se define |
+|---|---|---|
+| Por laboratorio | Proyecto Compose, puertos de LocalStack, PostgreSQL y Flink UI, endpoints de loopback | Parámetros de los scripts y sesión |
+| Recursos locales con valor por defecto | Bucket `lakehouse`, stream `data-engineering-local-stream`, Firehose, catálogo `jdbc_catalog`, base `lakehouse_db`, roles | Variables de `terraform/environments/local`, `.env`, argumentos de los scripts Python |
+| Constantes del contrato y del modelo | Seis campos del evento, tipos `PURCHASE`/`REFUND`, moneda `ARS`, UTC, tablas `transaction_metrics`, `late_events`, `invalid_events` | Contrato común y `JobSettings` |
+| Protección local | Cuenta STS `000000000000` | Guardas que impiden operar fuera de LocalStack |
+
+**Alcance de los valores fijos de la verificación.** `Deploy-CapstoneInfrastructure.ps1` verifica por API el inventario local esperado (bucket `lakehouse`, stream de 2 shards y 24 h, Firehose con prefijo `bronze/ingesta/`). `app/reconcile_batch.py` lee Iceberg con alcance `s3://lakehouse/` y busca la metadata en el catálogo `jdbc_catalog`, base `lakehouse_db`. Son los valores por defecto de `.env.example` y de Terraform local: si se cambian `FLINK_WAREHOUSE_URI`, `FLINK_CATALOG_NAME` o `FLINK_ICEBERG_DATABASE`, la conciliación no los sigue. Los puertos y endpoints sí son parámetros.
+
+## 9. Guía de reproducción desde un clon limpio
+
+Esta guía no requiere manifiestos, estados ni artefactos de ejecuciones anteriores: todo se genera en el equipo del evaluador.
+
+**Alcance de lo comprobado.** Conviene distinguir qué partes de esta receta se ejecutaron y cómo:
+
+- **Procedimiento versionado (gen6).** Los scripts y herramientas que usa la guía (sesión, bootstrap, `-ApplyTool tflocal`, Submit, perfil `pipeline`, publicación por fases, `verify_bronze.py`, conciliación y apagado) se ejecutaron de punta a punta en la prueba complementaria gen6, con un **lote de humo de 10 registros** (sección 14.3).
+- **Lote de ejemplo (`lote-01`, 60 registros).** Es el primer lote de la corrida definitiva gen5b. Su generación y el cálculo independiente de esperados se volvieron a ejecutar **sin red** con los comandos de la sección 9.7 (misma huella y mismos esperados).
+- **Comandos auxiliares de esta guía.** Las variables de sesión, las comprobaciones de código de salida, la selección del JobID, `Show-CapstoneWatermark`, la consulta 06c mediante `docker compose exec` y la carpeta del replay se revisaron estáticamente contra el código, pero **no** se ejecutaron literalmente en una nueva corrida integral.
+
+Por eso los resultados esperados de cada paso se apoyan en lo observado en gen5b y gen6, y la verificación de cada paso es la que decide si se continúa.
+
+Convenciones: los valores marcados con `# EJEMPLO` deben adaptarse; los marcados con `# COMPLETAR` se toman de la salida de un paso anterior. Todos los comandos se ejecutan en **la misma ventana** de PowerShell 5.1, desde la raíz del clon.
+
+**Códigos de salida en PowerShell 5.1.** Un comando que falla no detiene por sí solo los siguientes: si se pegan varias líneas, la consola ejecuta las demás aunque una haya terminado con error. Por eso:
+
+- Después de un **comando nativo** (`python`, `mvn`, `docker`, `git`) se comprueba `$LASTEXITCODE`, con la función `Assert-LastExit` definida en la sección 9.1.
+- Después de un **script PowerShell** del proyecto se comprueba `$?` inmediatamente (`if (-not $?) { ... }`). Los scripts terminan con `throw` o `exit 1` ante un bloqueo, lo que deja `$?` en `False`; en cambio, `$LASTEXITCODE` puede conservar el valor de un comando nativo anterior y no sirve para este control.
+- Los comandos que despliegan, envían el job o publican eventos están en bloques propios: se ejecuta uno, se verifica y recién entonces se pasa al siguiente. Si una comprobación muestra un error, no se ejecuta nada más del paso.
+
+Cada paso sigue el mismo recorrido: qué se va a hacer y, cuando no es evidente, por qué; los comandos; el resultado esperado; y la verificación antes de seguir. **Si una verificación no da el resultado esperado, no se continúa:** se revisa la causa en la salida del paso. En particular, no se reintenta un despliegue con el override modificado, no se reenvía un job con un resultado ambiguo y no se republica una fase de eventos. Como cada laboratorio es descartable, ante una duda sobre su estado la alternativa segura es detenerlo y empezar con un proyecto nuevo.
+
+```mermaid
+flowchart LR
+    A["9.1–9.3<br/>Clon, entorno<br/>y sesión"] --> B["9.4<br/>Infraestructura<br/>tflocal apply"]
+    B --> C["9.5–9.6<br/>Servicios, job<br/>y consumidor"]
+    C --> D["9.7<br/>Lote y<br/>esperados"]
+    D --> E["9.8<br/>Publicación<br/>por fases"]
+    E --> F["9.9<br/>Bronze y<br/>conciliación"]
+    F --> G["9.10 y 16<br/>Evidencias<br/>y apagado"]
+```
+
+### 9.1 Clonar y definir el laboratorio
+
+**Clonar el repositorio.**
+
+```powershell
+git clone https://github.com/tunbaruzzo/data-engineering-terraform-aws.git
+Set-Location data-engineering-terraform-aws
+```
+
+Después del clon, elegir **una** de estas dos alternativas; no son pasos sucesivos:
+
+- **Versión integrada (`main`).** Es la rama predeterminada del repositorio, de modo que el clon ya queda en ella y no hace falta ningún comando adicional.
+- **Versión exacta identificada en el DAAT.** Para reproducir el código tal como se evaluó, posicionarse en el commit o tag que cita el documento. Git queda en modo *detached HEAD*, adecuado para reproducir y no para desarrollar:
+
+  ```powershell
+  git switch --detach <commit-o-tag>                   # COMPLETAR: commit o tag indicado en el DAAT
+  ```
+
+La rama `feature/capstone-realtime` se conserva como registro del desarrollo del proyecto final.
+
+**Definir el laboratorio.** Se define un nombre de proyecto y tres puertos que no estén en uso. Cada laboratorio tiene sus propios contenedores, volúmenes, estado Terraform y catálogo: así una ejecución nueva no puede mezclar datos con otra anterior.
+
+```powershell
+$Proj = 'data-engineering-capstone-eval'                # EJEMPLO: nombre nuevo (minúsculas, dígitos, - o _)
+$Ls = 4590; $Pg = 5450; $Ui = 8095                      # EJEMPLO: puertos libres (LocalStack, PostgreSQL, Flink UI)
+$Py = '.\.venv\Scripts\python.exe'
+$FlinkApi = "http://127.0.0.1:$Ui"
+$Runs = Join-Path $env:LOCALAPPDATA 'DataEngineering\capstone-runs'
+$B  = Join-Path $Runs "batches\$Proj-lote-01"           # manifiesto, esperados y registros de publicación
+$Ev = Join-Path $Runs "$Proj-evidencias"                # salidas de verificación
+New-Item -ItemType Directory -Path $B, $Ev | Out-Null           # falla si ya existen: elegir otro $Proj
+
+function Assert-LastExit([string]$Paso) {                        # control de comandos nativos (ver arriba)
+    if ($LASTEXITCODE -ne 0) { throw "$Paso terminó con código $LASTEXITCODE. No continuar." }
+}
+
+Get-NetTCPConnection -State Listen -LocalPort $Ls, $Pg, $Ui -ErrorAction SilentlyContinue   # no debe listar nada
+docker ps -a --filter "label=com.docker.compose.project=$Proj" --format '{{.Names}}'          # no debe listar nada
+```
+
+**Resultado esperado:** las dos comprobaciones finales no listan nada. Si un puerto está ocupado o el proyecto ya existe, elegir otros valores; no reutilizar un laboratorio anterior. `$B` y `$Ev` quedan fuera del repositorio y fuera del directorio privado que crea el bootstrap.
+
+### 9.2 Entorno Python, pruebas y JAR
+
+Se crea el entorno virtual propio del clon, se ejecutan las pruebas que no necesitan infraestructura y se compila el job. El JAR no se versiona: el Submit exige uno compilado a partir del código vigente.
+
+```powershell
+py -3.13 -m venv .venv;                                  Assert-LastExit 'Creación del entorno virtual'
+.\.venv\Scripts\Activate.ps1                            # deja tflocal en el PATH de la sesión
+& $Py -m pip install -r requirements-dev.txt;           Assert-LastExit 'pip install'
+& $Py -B -m pytest -q tests;                            Assert-LastExit 'pytest'   # sin red; las de integración se omiten sin base efímera
+mvn -B -f flink-app\pom.xml package;                    Assert-LastExit 'Maven'    # pruebas JUnit y target\lakehouse-local.jar (no se versiona)
+```
+
+**Resultado esperado:** `pip` termina sin errores, pytest sin pruebas fallidas y Maven con `BUILD SUCCESS`. Referencias registradas, de ejecuciones distintas: pytest 133 aprobadas y 16 omitidas en `4fda868`; Maven 34/34 en los clones de gen5b (`918a55b`) y gen6 (`523556b`). Maven no se repitió en `4fda868`, que no modificó el código Java. Las pruebas de integración con PostgreSQL efímero requieren `CAPSTONE_TEST_PG_EPHEMERAL=1` y se describen en la sección 14. Si alguna prueba falla, no continuar.
+
+### 9.3 Configurar `.env` e inicializar la sesión
+
+El `.env` contiene las contraseñas del laboratorio y el token personal de LocalStack; la sesión fija el proyecto, los puertos y las protecciones contra AWS real (sección 8).
+
+```powershell
+Copy-Item .env.example .env      # luego completar las variables de la sección 8.2 con un editor
+. .\scripts\Initialize-CapstoneSession.ps1 -ProjectName $Proj -LocalStackPort $Ls -PostgresHostPort $Pg -FlinkUiPort $Ui
+if (-not $?) { throw 'La sesión no quedó configurada. No continuar.' }
+```
+
+**Resultado esperado:** el script muestra el proyecto, los endpoints `http://127.0.0.1:<puerto>`, "Credenciales ficticias: CONFIGURADAS" y "SESION LOCAL CONFIGURADA".
+
+### 9.4 Infraestructura local con `tflocal apply`
+
+Se crea, primero, el bucket que guarda el estado remoto de Terraform y, después, la infraestructura del laboratorio: red, IAM, S3, Kinesis y Firehose.
+
+Primero el bootstrap, y solo si terminó bien:
+
+```powershell
+.\scripts\Start-CapstoneBootstrap.ps1 -ProjectName $Proj -LocalStackPort $Ls -PostgresHostPort $Pg -FlinkUiPort $Ui
+if (-not $?) { throw 'El bootstrap se detuvo. No continuar con el despliegue.' }
+```
+
+Después, el despliegue:
+
+```powershell
+.\scripts\Deploy-CapstoneInfrastructure.ps1 -Mode Deploy -ApplyTool tflocal -ProjectName $Proj -LocalStackPort $Ls -PostgresHostPort $Pg -FlinkUiPort $Ui
+if (-not $?) { throw 'El despliegue se detuvo. Revisar el bloqueo informado; no reintentar con el override modificado.' }
+```
+
+**Qué hace.** El bootstrap verifica que el proyecto sea nuevo, inicia LocalStack, audita el override de tflocal y crea el bucket del backend remoto (4 recursos) desde un plan guardado. El despliegue genera el backend del laboratorio, inicializa, valida, planifica y audita el plan (25 creaciones, 0 modificaciones, 0 eliminaciones, endpoints solo locales, hash SHA256), lo aplica con la invocación literal `tflocal apply <plan>`, verifica los recursos por API y comprueba idempotencia con un segundo plan sin cambios.
+
+**Por qué `-ApplyTool tflocal`.** La consigna pide `tflocal apply` desde cero. La opción aplica **el mismo plan auditado**: retira temporalmente el override auditado (tflocal lo regenera), inyecta el bucket del laboratorio en `backend.tf` solo durante el apply para evitar el bucket por defecto `tf-test-state` y restaura los bytes originales en un `finally`; después comprueba el SHA256 del backend y del plan. El valor por defecto, `-ApplyTool terraform`, aplica el mismo plan con Terraform y el override auditado.
+
+**Resultado esperado:** el bootstrap termina con `BOOTSTRAP LOCAL: COMPLETADO` (4 recursos) y el despliegue con `DESPLIEGUE MODULAR AUTOMATIZADO: COMPLETADO`: plan auditado con 25 creaciones, 0 modificaciones y 0 eliminaciones; `tflocal apply` sin errores; verificación por API superada (bucket `lakehouse`, stream de 2 shards ACTIVE con retención de 24 h, Firehose con prefijo `bronze/ingesta/`) y plan de idempotencia sin cambios. Si el script se detiene en una auditoría (endpoints no locales, acciones inesperadas, hash distinto), no forzar el apply ni editar el override: el bloqueo es la protección.
+
+`-Mode Inspect` (predeterminado) solo lee el estado existente. Prueba estática de la opción, sin ejecutar nada: `powershell -NoProfile -ExecutionPolicy Bypass -File tests\deploy\Test-DeployTflocalApply.ps1`.
+
+### 9.5 Imágenes, servicios y job Flink
+
+Se construyen las imágenes locales, se inician PostgreSQL y el clúster Flink, y se envía el job. El envío pasa por un modo de simulación (`Plan`) antes del envío real, para comprobar que el laboratorio, el stream y el artefacto son los esperados sin modificar nada.
+
+**Imágenes y servicios.**
+
+```powershell
+docker compose build jobmanager taskmanager;                              Assert-LastExit 'Imagen Flink'
+docker compose --profile pipeline build ingest-consumer;                  Assert-LastExit 'Imagen pipeline'   # la imagen también la usa mv-refresh
+docker compose up -d --no-recreate postgres checkpoint-init jobmanager taskmanager; Assert-LastExit 'Inicio de servicios'
+docker compose ps                                                         # postgres healthy; jobmanager y taskmanager en ejecución
+```
+
+**Simulación (modo Plan).** Solo lectura: no crea archivos ni envía nada.
+
+```powershell
+.\scripts\Submit-CapstoneFlinkJob.ps1 -Mode Plan -ProjectName $Proj -LocalStackPort $Ls -PostgresHostPort $Pg -FlinkUiPort $Ui
+if (-not $?) { throw 'El modo Plan informó un bloqueo. No ejecutar el Submit.' }
+```
+
+**Verificación del Plan.** La salida debe terminar con `===== RESULTADO DE LA SIMULACION =====`, `Archivos creados: 0 | Submits: 0` y la cantidad de controles superados (14 en gen6), sin ninguna línea `[BLOQUEO]`. Si en lugar de eso informa `RESULTADO: SIN REENVIO (job ya activo y verificado)`, el job ya existe y no se ejecuta el Submit.
+
+**Envío (modo Submit).** Solo después de verificar el Plan:
+
+```powershell
+.\scripts\Submit-CapstoneFlinkJob.ps1 -Mode Submit -ProjectName $Proj -LocalStackPort $Ls -PostgresHostPort $Pg -FlinkUiPort $Ui
+if (-not $?) { throw 'El Submit no terminó bien. Revisar el resultado registrado en flink-submits; no reenviar.' }
+```
+
+**Identificación del job.** Se exige exactamente un job activo y que esté en RUNNING; con cero o con más de uno, el paso se detiene:
+
+```powershell
+$JobId = $null
+$Activos = @((Invoke-RestMethod "$FlinkApi/jobs").jobs | Where-Object { $_.status -notin 'FINISHED', 'CANCELED', 'FAILED' })
+if ($Activos.Count -ne 1 -or $Activos[0].status -ne 'RUNNING') {
+    throw "Se esperaba exactamente 1 job activo en RUNNING y hay $($Activos.Count). No continuar."
+}
+$JobId = $Activos[0].id; $JobId
+```
+
+- `--no-recreate` evita recrear LocalStack, que perdería sus recursos con `PERSISTENCE=0`. PostgreSQL se inicializa con `sql/preentrega06.sql` y las migraciones 001 y 002.
+- El modo **Plan** es de solo lectura: muestra cada control superado (aislamiento del laboratorio, ARN del stream tomado del estado remoto y contrastado con la API local, artefacto compilado vigente, ausencia de jobs e intenciones pendientes) y el primer bloqueo. El modo **Submit** persiste un registro de intención, copia el JAR al JobManager, verifica su SHA256, ejecuta `flink run` y espera RUNNING.
+- Si ya hay un job activo verificado, una nueva invocación no lo duplica (`ALREADY_ACTIVE_VERIFIED`). Un resultado ambiguo (`SUBMIT_AMBIGUOUS`) bloquea nuevos submits hasta registrar una resolución manual: no reenviar.
+- Pruebas del script, sin servicios: `tests\submit\Test-SubmitFlinkJobNegative.ps1`, `Test-SubmitFlinkJobLock.ps1` y `Test-SubmitFlinkJobAmbiguity.ps1`.
+
+**Resultado esperado:** `postgres` saludable y `jobmanager`/`taskmanager` en ejecución; el modo Plan sin bloqueos; el Submit con `===== RESULTADO DEL SUBMIT =====`, `RUNNING: SI` y el JobID; la identificación del job con un único JobID. El propio Submit aclara que RUNNING no equivale a validar el procesamiento: eso se comprueba en las secciones 9.8 y 9.9.
+
+### 9.6 Rama analítica (perfil `pipeline`)
+
+Se inician el consumidor continuo y el refresco periódico de la vista materializada. Desde este momento el consumidor sondea ambos shards, aunque todavía no haya eventos.
+
+```powershell
+docker compose --profile pipeline up -d --no-deps ingest-consumer mv-refresh; Assert-LastExit 'Inicio del perfil pipeline'
+docker compose --profile pipeline ps                              # ingest-consumer y mv-refresh: healthy
+```
+
+El perfil evita que un `docker compose up` común inicie estos servicios; `--no-deps` impide tocar los ya iniciados.
+
+**Resultado esperado:** ambos servicios `healthy`, sin reinicios. Si el consumidor termina, su código de salida orienta el diagnóstico: 78 indica un error permanente de configuración o permisos; 75, errores transitorios agotados (sección 11.1).
+
+### 9.7 Lote de prueba: manifiesto y esperados independientes
+
+Se genera un lote determinista con casos controlados (válidos, duplicados, fuera de orden, tardíos, inválidos y eventos de avance) y se calcula, por separado, qué resultado debería producir. Ese cálculo independiente es la referencia de la conciliación: que PostgreSQL e Iceberg coincidan entre sí no alcanza, porque ambas ramas podrían equivocarse de la misma manera.
+
+```powershell
+$G = @('--count','40','--seed','2026','--base-time','2026-12-09T12:00:30Z','--duplicates','4','--out-of-order','4','--late','3','--invalid','7','--close-window')
+$Out = & $Py -I -B producer\capstone_producer.py generate @G --output "$B\manifest.jsonl"; Assert-LastExit 'generate'
+$Out | Set-Content -Encoding utf8 "$B\summary.txt"
+$Summary = ($Out | Where-Object { $_ -notmatch '^MODO ' }) -join "`n" | ConvertFrom-Json
+$H = $Summary.batch_fingerprint                  # 276f47d0…6542df para estos parámetros
+$Summary.phases                                  # main 48, advance 2, late_invalid 10
+$Summary.advance.expected_watermark_at_least     # 2026-12-09T12:02:04.999+00:00
+
+& $Py -I -B scripts\independent_expected.py --windows 11:59,12:00,12:01 --manifest "$B\manifest.jsonl" --output "$B\expected.txt"
+Assert-LastExit 'Esperados independientes'
+```
+
+- `generate` no usa la red. Con la misma semilla y base temporal produce siempre el mismo lote; la huella (SHA256 de secuencia, fase, partition key y datos) lo identifica.
+- `scripts/independent_expected.py` calcula los resultados esperados **solo** a partir de los manifiestos, sin importar el productor, el job ni la conciliación: deduplica por `transaction_id`, excluye los inválidos y separa los tardíos. No usar el resumen de `generate` como `expected.txt`.
+- Ventanas de este lote: tardíos en 11:59; ventanas objetivo 12:00 y 12:01; los dos eventos de avance caen en 12:02, que queda abierta y fuera de la conciliación.
+
+### 9.8 Publicación por fases
+
+**Por qué por fases.** Flink cierra una ventana de event time recién cuando el watermark la supera, y el watermark efectivo es el mínimo entre los dos shards. Si los tardíos se publicaran junto con el resto, podrían llegar mientras su ventana sigue abierta y se agregarían como eventos normales: la prueba no demostraría el tratamiento de tardíos. Por eso el lote se divide en tres fases y, antes de publicar los tardíos, se comprueba que el watermark haya cerrado las ventanas objetivo (sección 10.2).
+
+Cada fase se publica por separado, con confirmación explícita (`--confirm-publish`), la huella del lote (`--expect-fingerprint`) y un registro nuevo por fase (`--publish-log`). Sin huella, una fase parcial se rechaza antes de tocar la red. Una fase se publica **solo después** de verificar la anterior.
+
+**No reenviar.** Si una publicación termina con error o su resultado es dudoso, no repetir el comando: revisar primero el registro de esa fase (la primera línea describe el envío y cada línea siguiente, un registro enviado o el error que lo detuvo) y comprobar qué llegó al consumidor y a Bronze.
+
+**`--allow-invalid` solo en la última fase.** El productor exige esa opción únicamente cuando la fase seleccionada contiene eventos inválidos (la comprobación se hace después de filtrar por `--phase`). En este lote los 7 inválidos pertenecen a `late_invalid`; `main` (40 válidos, 4 duplicados y 4 fuera de orden) y `advance` (2 eventos de avance) no los contienen, por lo que se publican sin esa opción.
+
+Función auxiliar para leer el watermark de cada operador por la API REST de Flink (equivale a la pestaña *Watermarks* de la Flink UI). Distingue tres situaciones: la métrica todavía no está publicada, el operador conserva el valor inicial (`Long.MIN_VALUE`, es decir, todavía no recibió ningún watermark) o hay un watermark válido, que se muestra en UTC. Si el operador tiene más de una subtarea, toma el mínimo.
+
+```powershell
+function Show-CapstoneWatermark {
+    $job = Invoke-RestMethod "$FlinkApi/jobs/$JobId"
+    if ($job.state -ne 'RUNNING') { Write-Warning "El job $JobId está en estado $($job.state)." }
+    foreach ($v in $job.vertices) {
+        $w = @(Invoke-RestMethod "$FlinkApi/jobs/$JobId/vertices/$($v.id)/watermarks" |
+               Where-Object { $_.id -like '*.currentInputWatermark' })
+        if ($w.Count -eq 0) {
+            $t = 'SIN METRICA (todavía no publicada)'
+        } else {
+            $ms = @($w | ForEach-Object { [long]$_.value } | Sort-Object)[0]
+            if ($ms -eq [long]::MinValue) { $t = 'INICIAL (todavía sin watermark)' }
+            elseif ($ms -le 0)            { $t = "VALOR INESPERADO ($ms)" }
+            else { $t = [DateTimeOffset]::FromUnixTimeMilliseconds($ms).UtcDateTime.ToString('yyyy-MM-ddTHH:mm:ss.fffZ') }
+        }
+        '{0,-75} {1}' -f $v.name, $t
+    }
+}
+```
+
+**Fase 1 — `main`** (48 registros: válidos, duplicados y fuera de orden):
+
+```powershell
+& $Py -I -B producer\capstone_producer.py publish @G --phase main --expect-fingerprint $H `
+    --project $Proj --localstack-port $Ls --confirm-publish --publish-log "$B\publish-main.jsonl"
+Assert-LastExit 'Publicación de main (no reenviar: revisar el registro)'
+```
+
+**Verificación 1 — procesamiento.** Comprobar el registro de la publicación y, repitiendo las consultas hasta que se estabilicen, el consumidor y el watermark:
+
+```powershell
+(Get-Content "$B\publish-main.jsonl").Count                       # 49: encabezado + 48 envíos
+Select-String -Path "$B\publish-main.jsonl" -Pattern '"error"'    # no debe listar nada
+docker compose --profile pipeline logs --tail 30 ingest-consumer  # insertados 44 y duplicados 4 en total
+Show-CapstoneWatermark                                            # operador de ventanas por debajo de 12:01:00: ventanas abiertas
+```
+
+**Fase 2 — `advance`** (un evento válido por shard, posterior a las ventanas objetivo):
+
+```powershell
+& $Py -I -B producer\capstone_producer.py publish @G --phase advance --expect-fingerprint $H `
+    --project $Proj --localstack-port $Ls --confirm-publish --publish-log "$B\publish-advance.jsonl"
+Assert-LastExit 'Publicación de advance (no reenviar: revisar el registro)'
+```
+
+**Verificación 2 — watermark efectivo.** Repetir `Show-CapstoneWatermark` hasta que el operador que contiene `Transaction metrics` muestre una fecha **mayor o igual** que `$Summary.advance.expected_watermark_at_least` (12:02:04.999). `SIN METRICA`, `INICIAL` o una fecha menor significan que las ventanas siguen abiertas. El watermark del operador es el mínimo entre los dos shards: si uno no recibió su avance, los tardíos no se clasificarían como tales. **No continuar hasta verificarlo.**
+
+**Fase 3 — `late_invalid`** (3 tardíos y 7 inválidos; única fase que requiere `--allow-invalid`):
+
+```powershell
+& $Py -I -B producer\capstone_producer.py publish @G --phase late_invalid --expect-fingerprint $H `
+    --project $Proj --localstack-port $Ls --confirm-publish --allow-invalid --publish-log "$B\publish-late_invalid.jsonl"
+Assert-LastExit 'Publicación de late_invalid (no reenviar: revisar el registro)'
+```
+
+**Resultado esperado:** el consumidor registra 7 rechazados (uno por tipo de inválido) e inserta los 3 tardíos, porque PostgreSQL acepta todo evento válido; en Flink, los contadores `lateEvents` e `invalidEvents` llegan a 3 y 7, y esos eventos se escriben en `late_events` e `invalid_events` con el checkpoint siguiente. Estos valores provienen de los totales observados con este mismo lote en las corridas anteriores (gen4 y gen5b); en una ejecución nueva se confirman con la verificación de la sección 9.9.
+
+### 9.9 Verificación de Bronze y conciliación
+
+Se comprueba cada rama contra el manifiesto: Bronze debe contener exactamente lo publicado, y PostgreSQL e Iceberg deben coincidir entre sí y con los esperados independientes.
+
+**Cuándo verificar.** Esperar unos 60 s después de la última fase es solo una **referencia inicial**, derivada de la configuración: el buffer de Firehose (60 s o 5 MB), el intervalo de checkpoints de Flink (60 s; Iceberg confirma los datos al completar cada checkpoint) y el refresco de la vista (cada 30 s). No es una garantía de entrega ni de actualización. Lo que habilita a dar el paso por validado son las confirmaciones efectivas:
+
+- **Bronze:** `verify_bronze.py` informa `OK` con todos los registros del manifiesto.
+- **Iceberg:** al menos un checkpoint `COMPLETED` posterior a la última publicación (`GET /jobs/<id>/checkpoints`, campo `latest.completed`), y los datos visibles en Iceberg a través de la conciliación.
+- **PostgreSQL:** un refresco `OK` de la vista posterior a la llegada de las últimas filas (frescura `OK` en la conciliación).
+- **Conciliación:** resultado `OK`, con lectura estable.
+
+Si alguna confirmación todavía no se cumple, se espera y se repite la verificación; no se republica nada.
+
+```powershell
+& $Py -I -B scripts\verify_bronze.py --project $Proj --localstack-port $Ls `
+    --manifest "$B\manifest.jsonl" --output "$Ev\verify_bronze-1.json"
+Assert-LastExit 'Verificación de Bronze'
+
+(Invoke-RestMethod "$FlinkApi/jobs/$JobId/checkpoints").latest.completed | Select-Object id, status, latest_ack_timestamp
+
+& $Py -I -B app\reconcile_batch.py --pg-port $Pg --s3-endpoint "http://127.0.0.1:$Ls" `
+    --window-from 2026-12-09T11:59:00Z --window-to 2026-12-09T12:02:00Z `
+    --manifest "$B\manifest.jsonl" --expected-txt "$B\expected.txt" --output "$Ev\reconcile-1.json"
+Assert-LastExit 'Conciliación'
+```
+
+- `verify_bronze.py` lee Bronze con el mismo aislamiento del productor. Resultado esperado: `OK`, 60/60 registros (incluidos los 4 duplicados exactos y el JSON truncado intencional). Salidas: 0 OK, 1 diferencias, 2 error.
+- `latest_ack_timestamp` (milisegundos epoch) debe ser posterior a la publicación de `late_invalid`.
+- `reconcile_batch.py` debe informar 5 grupos `OK` (11:59 PURCHASE solo con tardíos; 12:00 y 12:01 con PURCHASE y REFUND), diferencia 0 / 0.00, lectura estable y frescura OK. El límite superior del universo es exclusivo y no debe incluir la ventana abierta 12:02.
+- **Repetir una verificación.** Ninguna de las dos herramientas sobrescribe archivos: si el archivo de salida ya existe, terminan con error. Cada repetición usa un nombre nuevo (`verify_bronze-2.json`, `reconcile-2.json`, …), de modo que queda registro de todos los intentos.
+- Si el resultado es `MISMATCH`, la columna `detalle` del JSON indica qué difiere. No republicar eventos para "corregirlo": primero revisar si la ventana estaba cerrada, si la vista ya se había refrescado y qué llegó a cada rama. `UNSTABLE` indica que los datos cambiaron durante la lectura; se repite la conciliación (es de solo lectura) cuando el pipeline está en reposo.
+
+**Caso negativo opcional** (solo lectura): sin `--manifest` y con `--window-to 2026-12-09T12:03:00Z`, el universo incluye la ventana abierta 12:02, cuyos eventos de avance están en PostgreSQL y todavía no en Iceberg: el resultado es `MISMATCH` con salida 1.
+
+### 9.10 Observabilidad y resguardo de evidencias
+
+```powershell
+Invoke-RestMethod "$FlinkApi/jobs/$JobId/checkpoints" | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 "$Ev\flink_checkpoints.json"
+Invoke-RestMethod "$FlinkApi/jobs/$JobId/exceptions"  | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 "$Ev\flink_exceptions.json"
+docker compose --profile pipeline logs --tail 200 ingest-consumer mv-refresh | Set-Content -Encoding utf8 "$Ev\pipeline_logs.txt"
+```
+
+Consulta de llegada, lag y frescura en PostgreSQL (la misma que produjo la captura 06c), ejecutada dentro del contenedor con el usuario administrador definido en `.env`:
+
+```powershell
+$Sql = @'
+\pset footer off
+SELECT shard_id, count(*) AS filas,
+       round(percentile_cont(0.5)  WITHIN GROUP (ORDER BY extract(epoch FROM arrival_timestamp - approximate_arrival_timestamp))::numeric * 1000) AS p50_ms,
+       round(percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM arrival_timestamp - approximate_arrival_timestamp))::numeric * 1000) AS p95_ms,
+       max(arrival_timestamp) AS ultimo_arrival
+FROM analytics.kinesis_events GROUP BY shard_id ORDER BY shard_id;
+SELECT status, row_count AS filas_mv, max_arrival_timestamp, finished_at AS ultimo_refresco,
+       date_trunc('second', now() - finished_at) AS antiguedad_refresco
+FROM analytics.mv_refresh_log ORDER BY finished_at DESC LIMIT 1;
+'@
+$Sql | docker compose exec -T postgres sh -c 'psql -X -v ON_ERROR_STOP=1 -U $POSTGRES_USER -d $POSTGRES_DB'
+```
+
+Los manifiestos, esperados, registros de publicación y salidas ya quedan en `$B` y `$Ev`; los estados, planes y registros de submit, en el directorio privado del laboratorio. Los estados y planes de Terraform pueden contener información sensible (identificadores, configuración y valores de los recursos): deben permanecer fuera del repositorio y no se incluyen en evidencias. Antes de detener el laboratorio, seguir la [sección 16](#16-apagado-seguro-y-limitaciones).
+
+## 10. Procesamiento y contrato de eventos
+
+### 10.1 Contrato común
+
+**Qué.** Un evento válido es un objeto JSON con exactamente seis campos: `transaction_id` (UUID), `user_id`, `event_type` (`PURCHASE` o `REFUND`), `amount` (numérico y dentro de rango), `currency` (`ARS`) y `timestamp` (ISO 8601 extendido con desplazamiento UTC).
+
+**Por qué común.** La conciliación compara dos ramas que validan por separado. Si Flink y el consumidor aplicaran reglas distintas, un mismo evento podría ser válido en una rama y rechazado en la otra. `flink-app/.../EventContract.java` y `common/event_contract.py` aplican las mismas reglas en el mismo orden; la fixture `tests/fixtures/contract_cases.jsonl` (31 casos: 8 válidos y 23 inválidos, con el resultado esperado escrito a mano) la leen la prueba JUnit y las pruebas Python, con resultados idénticos.
+
+| Motivo de rechazo | Regla |
+|---|---|
+| `malformed_utf8`, `malformed_json`, `not_an_object` | Bytes no UTF-8, JSON inválido (incluye `NaN`) o un valor que no es objeto |
+| `field_set_mismatch` | Los campos deben ser exactamente los seis del contrato |
+| `invalid_text_field` | Texto vacío o de otro tipo |
+| `unknown_event_type`, `wrong_currency` | Tipo no admitido; moneda distinta de `ARS` |
+| `invalid_amount_type`, `amount_out_of_range` | Importe no numérico o fuera de rango |
+| `invalid_timestamp`, `timestamp_not_utc` | ISO 8601 extendido no interpretable; desplazamiento distinto de UTC |
+| `invalid_transaction_id` | No es un UUID |
+
+El parser no lanza excepciones: cada evento inválido sale con su motivo y el payload original. Python se restringe deliberadamente al formato que acepta Java (por ejemplo, rechaza `+0000` o la coma decimal).
+
+### 10.2 Event time, watermarks y topología del job
+
+**Qué problema resuelve.** Las métricas se calculan por el momento en que ocurrió cada transacción (*event time*), no por el momento en que llegó al sistema. En un stream los eventos pueden llegar desordenados o con retraso, y además cada shard avanza a su propio ritmo. Flink necesita entonces un criterio para decidir cuándo una ventana de un minuto está completa y puede emitirse: ese criterio es el *watermark*, una estimación de hasta qué instante de event time ya llegaron los datos.
+
+**Cómo funciona en este job.** El watermark de cada shard es el máximo event time observado menos 10 s de desorden tolerado (menos 1 ms). Como un mismo operador recibe datos de los dos shards, su watermark es el **mínimo** entre ambos: una ventana se cierra solo cuando los dos shards la superaron. Un evento que llega con un event time cuya ventana ya cerró es *tardío*: no se pierde, sino que se desvía a `late_events` con su payload.
+
+**Implicaciones para la integridad.** El watermark define qué datos entran en cada agregado de Iceberg. Un desorden tolerado mayor reduce los tardíos, pero demora la emisión de resultados; un shard sin datos podría frenar todas las ventanas, y por eso, tras 30 s de inactividad (*idleness*), deja de contar para el mínimo, a costa de que un evento retrasado de ese shard se vuelva tardío. Este equilibrio se analiza en el DAAT.
+
+Ejemplo con el lote de la sección 9 (ventanas de 60 s):
 
 ```text
-docker-compose.yml
-.env.example
-requirements.txt
-README.md
-infra/                          # Terraform exclusivamente local
-app/
-├── pom.xml
-├── requirements.txt
-├── producer_local.py
-├── query_iceberg.py
-├── query_integrated.py
-└── src/main/java/com/dataengineering/LakehouseJob.java
-scripts/
-├── producer_flink.py
-├── consumer_kinesis_postgres.py
-├── producer_local_test.py
-├── refresh_materialized_view.py
-├── verify_failure_recovery.py
-└── verify_idempotent_replay.py
-sql/
-├── preentrega06.sql
-└── postgres/99_set_passwords.sh
-modules/redshift/
-├── variables.tf
-├── iam.tf
-├── main.tf
-└── outputs.tf
-environments/dev/               # Terraform AWS; no aplicar para la 06
-tests/test_producer_flink.py
+event time       11:59         12:00         12:01         12:02
+                 └─ ventana ─┘ └─ ventana ─┘ └─ ventana ─┘ └─ ventana ─┘
+main             (tardíos       ■■■■■■■■■■■■  ■■■■■■■       watermark ≈ 12:00:58 → 12:00 y 12:01 abiertas
+                  todavía no)
+advance                                                      ■ un evento por shard → watermark ≥ 12:02:04.999
+                                                               → se emiten 12:00 y 12:01
+late_invalid     ■■■ (11:59)    ventana ya cerrada → late_events; los inválidos → invalid_events
 ```
 
-El directorio redundante `environments/local/` se retiró del repositorio y se respaldó junto con su estado fuera de Git. La infraestructura local activa se administra exclusivamente desde `infra/`. Los ocho SQL iniciales de PostgreSQL se consolidaron en `sql/preentrega06.sql` y se respaldaron fuera del repositorio. El script de contraseñas sigue separado para no incorporar valores sensibles al SQL de esquema. El JOIN de DuckDB se ejecuta desde `app/query_integrated.py`. Su SQL también se incluye en el apéndice 09 de `sql/preentrega06.sql`, completamente comentado y después del `COMMIT`, para documentar la integración sin ejecutar instrucciones de DuckDB durante la inicialización de PostgreSQL.
+**Evolución.** En las primeras versiones, la fuente no generaba watermarks y la estrategia se aplicaba después del parseo, con un único generador para ambos shards. Ahora se pasa a `fromSource`, de modo que el conector mantiene un watermark por shard; además, solo los eventos válidos lo adelantan, y un timestamp inválido no puede cerrar ventanas.
 
-### Preparación y configuración del entorno
-
-Receta para un **laboratorio nuevo e independiente**. No ejecutar sobre volúmenes existentes sin revisar su estado y los datos conservados.
-
-Requisitos: Windows PowerShell, Docker Desktop, Python, Git, Java 11, Maven, Terraform y acceso a Internet para dependencias, extensiones e imágenes. Utilizar los archivos de dependencias del repositorio.
-
-Desde la raíz:
-
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python -m pip install -r app/requirements.txt
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```text
+Kinesis (2 shards, watermark por shard)
+  -> validate-contract ──(inválidos)──────────────> invalid_events
+  -> keyBy(transaction_id) deduplicate-classify
+       ├─ duplicado: se cuenta y se descarta
+       └─ tardío ───────────────────────────────────> late_events
+  -> keyBy(eventType) ventana tumbling transaction-metrics
+       └─ sideOutputLateData (respaldo) ────────────> late_events
+  -> transaction_metrics
 ```
 
-Completar `.env` a partir de `.env.example`, sin copiar credenciales al README ni a Git. Conservar las claves y parámetros adicionales definidos en la plantilla. Variables principales:
+**Watermarks por shard.** El watermark del operador es el mínimo entre los shards activos. Un shard sin datos durante 30 s deja de frenar el avance; si vuelve con eventos antiguos, el watermark combinado no retrocede, esos eventos se clasifican como tardíos y el shard vuelve a contar en el mínimo cuando su propio watermark alcanza a los demás. Un shard que nunca emitió no participa del mínimo.
 
-| Variable / grupo | Valor o propósito |
-|---|---|
-| `LOCALSTACK_AUTH_TOKEN` | Token válido de LocalStack, privado |
-| `POSTGRES_DB` | `lakehouse` |
-| `POSTGRES_ADMIN_USER` | `postgres` |
-| `POSTGRES_ADMIN_PASSWORD` | Contraseña privada del administrador |
-| `CATALOG_DB_USER`, `CATALOG_DB_PASSWORD` | Usuario `lakehouse_user` y su contraseña privada |
-| `INGESTION_DB_USER`, `INGESTION_DB_PASSWORD` | Usuario `ingestion_app` y su contraseña privada |
-| `INGESTION_DB_HOST`, `INGESTION_DB_PORT` | `127.0.0.1`, `5433` |
-| `MV_REFRESH_DB_USER`, `MV_REFRESH_DB_PASSWORD` | Usuario `mv_refresh_app` y su contraseña privada |
-| `MV_REFRESH_INTERVAL_SECONDS` | `60` |
-| `DUCKDB_DB_USER`, `DUCKDB_DB_PASSWORD` | Usuario `duckdb_app` y su contraseña privada |
-| Hosts y puertos de los servicios de consulta/refresco | Usar los nombres de la plantilla; host local y puerto `5433` |
-| `KINESIS_ENDPOINT_URL` | `http://127.0.0.1:4566` |
-| `KINESIS_STREAM_NAME` | `data-engineering-local-stream` |
-| `KINESIS_REGION` | `us-east-1` |
+**Tardíos.** Un evento es tardío cuando el fin de su ventana (menos 1 ms) más el allowed lateness es menor o igual que el watermark actual: la misma regla del operador de ventanas. La clasificación se hace en la deduplicación para conservar motivo y payload; `sideOutputLateData` queda como respaldo. Con allowed lateness 0 no hay reemisión de ventanas.
 
-`POSTGRES_USER` y `POSTGRES_PASSWORD` se retiraron de `.env` y `.env.example`. Compose los mantiene como variables internas del contenedor PostgreSQL, con valores de administración, y de los contenedores Flink, con valores del usuario de catálogo. La aplicación Java no necesita cambiar sus nombres de entorno. El healthcheck de PostgreSQL utiliza `$$POSTGRES_USER`, que Compose deja para expansión dentro del contenedor.
+**Cierre de ventanas en las pruebas.** Flink emite una ventana cuando el watermark (máximo event time − desorden − 1 ms, mínimo entre shards) la supera. Al terminar un lote, la última ventana queda abierta. `--close-window` agrega un evento válido de avance temporal por shard, y la publicación por fases (sección 9.8) garantiza que los tardíos lleguen con las ventanas ya cerradas.
 
-```powershell
-docker compose config --quiet
-```
+### 10.3 Tablas Iceberg
 
-No ejecutar `docker compose config` sin `--quiet` al compartir una captura, pues puede imprimir valores sensibles. La configuración estática final fue validada el 30/11.
+- `transaction_metrics`: una fila por ventana de 60 s y tipo de evento, con conteo, importe total y promedio. La declara Glue en AWS y el job la crea en el catálogo JDBC local.
+- `late_events` e `invalid_events`: mismo esquema, particionadas por `day(processed_at)`. Se usan dos tablas para separar los dos motivos de cuarentena.
 
-### Orden resumido de ejecución local
-
-Para un laboratorio nuevo, seguir este orden (los comandos detallados se desarrollan en las secciones siguientes):
-
-1. Preparar dependencias y `.env`; verificar que los scripts shell tengan finales LF y validar Compose.
-2. Iniciar Compose y esperar la inicialización automática de PostgreSQL: primero el SQL consolidado, luego el script de credenciales. No ejecutar el SQL manualmente de nuevo como paso obligatorio.
-3. Crear y verificar la infraestructura de LocalStack con Terraform, revisando el plan antes de aplicar.
-4. Compilar y arrancar Flink; esperar `RUNNING` y publicar una sola vez los eventos de prueba.
-5. Ejecutar el consumidor de Kinesis a PostgreSQL; verificar RAW y checkpoints por shard.
-6. Refrescar la vista materializada y esperar que Flink confirme la ventana cerrada mediante un checkpoint.
-7. Ejecutar las consultas de monitoreo y el JOIN integrado en DuckDB para la ventana UTC de esa ejecución.
-
-La validación Terraform de Redshift es independiente del laboratorio local.
-
-### Inicialización automática y permisos PostgreSQL
-
-Para una instalación nueva, iniciar los servicios declarados en Compose y esperar a que estén disponibles:
-
-```powershell
-docker compose up -d
-docker compose ps
-Invoke-RestMethod http://localhost:8081/overview | Select-Object taskmanagers,'slots-total','slots-available'
-```
-
-El servicio `postgres` monta los archivos en modo de solo lectura:
-
-| Origen | Destino |
-|---|---|
-| `sql/preentrega06.sql` | `/docker-entrypoint-initdb.d/01_preentrega06.sql` |
-| `sql/postgres/99_set_passwords.sh` | `/docker-entrypoint-initdb.d/99_set_passwords.sh` |
-
-La imagen oficial ejecuta estos archivos al inicializar un directorio de datos vacío. El SQL crea los objetos y roles en una transacción `BEGIN/COMMIT`. El script shell, con finales de línea LF, habilita los usuarios de servicio y configura sus contraseñas mediante `psql` y `\getenv`, sin almacenar secretos en Git. Para garantizar LF también al clonar en Windows con `core.autocrlf=true`, se incorporó la regla `*.sh text eol=lf` en `.gitattributes`. Se verificaron la regla y los finales LF del script antes de publicar.
-
-Los objetos principales son:
-
-- `analytics.kinesis_events`: tabla RAW con `payload JSONB`, `event_time`, `approximate_arrival_timestamp` de Kinesis y `arrival_timestamp` generado en PostgreSQL.
-- `analytics.kinesis_checkpoints`: último número de secuencia confirmado por stream y shard.
-- `analytics.kinesis_rejected_events`: estructura prevista para eventos inválidos; aún no utilizada por el consumidor.
-- `analytics.mv_transactions`: vista materializada con extracción y conversión explícita de campos del JSON (UUID, NUMERIC y TIMESTAMPTZ) y métricas de latencia.
-- `public.iceberg_tables` y `public.iceberg_namespace_properties`: tablas de metadatos del catálogo JDBC, no contienen los datos Parquet.
-
-| Usuario / rol | Alcance |
-|---|---|
-| `postgres` | Administración e inicialización; único superusuario del entorno nuevo validado |
-| `lakehouse_user` | Catálogo Iceberg; USAGE en `public`, sin CREATE; SELECT/INSERT/UPDATE/DELETE sobre las dos tablas JDBC |
-| `ingestion_writer` (NOLOGIN), `ingestion_app` | Persistencia de RAW y checkpoints; permisos acotados para las operaciones de ingesta |
-| `analytics_reader` (NOLOGIN) | Rol de lectura analítica definido en el SQL |
-| `mv_refresh_owner` (NOLOGIN), `mv_refresh_app` | Propietario de la vista y usuario de refresco; membresía INHERIT TRUE, SET FALSE |
-| `duckdb_reader` (NOLOGIN), `duckdb_app` | Lectura analítica y SELECT sobre `public.iceberg_tables` para resolver metadatos Iceberg |
-
-Se validó el SQL consolidado desde cero y su segunda ejecución, con los objetos esperados y avisos NOTICE sin errores. Se probó además el arranque automático en un contenedor aislado con volumen nuevo, y las cuatro autenticaciones de servicio por TCP: **4/4 correctas**, con acceso sin contraseña rechazado en los cuatro casos. El script de inicialización no vuelve a ejecutarse automáticamente cuando se reutiliza un volumen ya inicializado; cambiar `.env` no rota por sí solo las contraseñas almacenadas.
-
-### Infraestructura local con Terraform
-
-`infra/` contiene el provider AWS con endpoints explícitos de LocalStack y credenciales ficticias. El estado local `infra/terraform.tfstate` debe permanecer fuera de Git. Antes de aplicar, comprobar que todos los endpoints relevantes sean locales y revisar el plan completo. La infraestructura local no utiliza el backend remoto del entorno AWS.
-
-Receta de referencia desde la raíz, solamente para un laboratorio nuevo con LocalStack disponible (la secuencia de la 05 utilizó `tflocal`; la configuración de la 06 declara los endpoints locales directamente):
-
-```powershell
-terraform -chdir=infra init
-terraform -chdir=infra validate
-terraform -chdir=infra plan
-```
-
-Solo después de verificar que el plan corresponde a LocalStack y que no hay eliminaciones inesperadas, aplicar de forma interactiva y revisar nuevamente el plan mostrado:
-
-```powershell
-terraform -chdir=infra apply
-```
-
-En la ejecución de la 06 se observó `4 to add, 0 to change, 0 to destroy` y luego `4 added, 0 changed, 0 destroyed`. Este resultado corresponde a esa ejecución, no al plan de cinco recursos de la 05.
-
-```powershell
-docker compose exec -T localstack awslocal s3api get-bucket-versioning --bucket lakehouse
-docker compose exec -T localstack awslocal kinesis describe-stream-summary --stream-name data-engineering-local-stream --query 'StreamDescriptionSummary.{Status:StreamStatus,Shards:OpenShardCount}'
-```
-
-Resultado: versionado `Enabled`, stream `ACTIVE` con dos shards. No ejecutar `terraform destroy` ni aplicar contra el directorio respaldado.
-
-### Rama histórica — Flink, Iceberg y catálogo JDBC
-
-Reconstruir el JAR y obtener el ARN del stream local como en el laboratorio de la 05:
-
-```powershell
-mvn -f app/pom.xml clean package
-$streamArn = docker compose exec -T localstack env AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 aws --endpoint-url=http://localhost:4566 kinesis describe-stream-summary --stream-name data-engineering-local-stream --query StreamDescriptionSummary.StreamARN --output text
-docker compose cp app/target/lakehouse-local.jar jobmanager:/tmp/lakehouse-local.jar
-docker compose exec -T jobmanager flink run -d -c com.dataengineering.LakehouseJob /tmp/lakehouse-local.jar $streamArn
-```
-
-Comprobar el estado `RUNNING` en [Flink Dashboard](http://localhost:8081/) antes de publicar. En un entorno nuevo y sin ejecuciones previas, enviar una sola vez los seis eventos de prueba:
-
-```powershell
-python app/producer_local.py
-```
-
-Esperar el avance del watermark y al menos un checkpoint posterior que confirme la escritura. Para verificar el catálogo y consultar Iceberg, seguir las secciones 7–9 del laboratorio local de la 05, obteniendo siempre la referencia `metadata_location` vigente; no reutilizar el UUID de un archivo histórico.
-
-**Resultado observado el 29/11:** job `e873397d5733bba8840357b12366e8c7` en RUNNING, cuatro operadores activos, backpressure 0 % en el momento de la observación, tres checkpoints completados y cero fallidos. Se verificaron archivos Parquet, Avro y JSON y el registro JDBC de los metadatos.
-
-Durante la recuperación del laboratorio se encontró una referencia JDBC a metadatos inexistentes en S3 LocalStack. Se realizó previamente un dump PostgreSQL de formato CUSTOM, validado con `pg_restore -l` y SHA256, y se retiró únicamente la fila inconsistente de `public.iceberg_tables` correspondiente a `jdbc_catalog / lakehouse_db / transaction_metrics`. Flink reconstruyó la tabla. El respaldo se conserva fuera del repositorio. En el entorno utilizado, los objetos S3 esperados no estaban disponibles al retomar el laboratorio, mientras que PostgreSQL conservaba las referencias del catálogo. Antes de intervenir, comprobar la ubicación vigente y respaldar el catálogo; no borrar referencias válidas.
-
-### Rama caliente — Ingesta directa desde Kinesis
-
-```powershell
-python scripts/consumer_kinesis_postgres.py
-```
-
-El consumidor comprueba que el endpoint sea HTTP local en el puerto 4566 y que PostgreSQL utilice localhost/127.0.0.1 y el puerto 5433. Boto3 recibe explícitamente las credenciales ficticias `test/test`. La conexión a PostgreSQL usa `ingestion_app`. No utiliza S3 para recibir los eventos.
-
-Flujo de lectura y persistencia:
-
-1. Descubre los shards mediante la API Kinesis.
-2. Consulta el checkpoint PostgreSQL de cada shard.
-3. Utiliza `TRIM_HORIZON` si no existe checkpoint o `AFTER_SEQUENCE_NUMBER` para continuar desde la secuencia confirmada.
-4. Lee hasta 100 registros por shard en cada ejecución, convierte los bytes a JSON y valida el contrato de eventos. El contrato mantiene los tipos anteriores (`compra`, `pago`, `devolucion`) y admite `PURCHASE` y `REFUND` para el Lakehouse. El importe máximo es 50.000 ARS; el mínimo es 100 para el contrato anterior y 0,01 para el local.
-5. Inserta el evento y actualiza el checkpoint en una misma transacción PostgreSQL. La conversión del identificador de transacción a UUID se realiza al persistir.
-6. Finaliza una vez procesado el lote de cada shard. Volver a invocar para consumir nuevos registros; no es aún un servicio continuo.
-
-### Checkpoints, idempotencia y recuperación
-
-La clave primaria de RAW es `(stream_name, shard_id, sequence_number)` y existe además `UNIQUE (stream_name, transaction_id)`. La clave de checkpoints es `(stream_name, shard_id)`. El consumidor comprueba el checkpoint con `FOR UPDATE`, descarta secuencias ya confirmadas y evita retrocesos en su actualización numérica.
-
-La versión final utiliza `ON CONFLICT DO NOTHING` para la inserción de RAW, cubriendo ambas restricciones de unicidad. Una secuencia nueva con UUID repetido no inserta otra fila, pero permite confirmar el progreso del shard. El criterio elegido es **first write wins**: la primera fila se conserva incluso si un evento posterior con el mismo UUID presenta otro importe.
-
-Pruebas del consumidor realizadas con datos de laboratorio:
-
-| Prueba | Resultado |
-|---|---|
-| Reanudación desde checkpoint | Continuación desde `AFTER_SEQUENCE_NUMBER` |
-| `scripts/verify_failure_recovery.py` | 6 filas iniciales; fallo simulado antes del checkpoint; rollback correcto, checkpoint sin cambios y recuperación correcta; 7 filas finales |
-| `scripts/producer_local_test.py` | Un evento explícitamente dirigido a cada shard mediante ExplicitHashKey |
-| Estado RAW tras pruebas auxiliares | 8 filas en shard 0, 1 en shard 1: 9 filas; dos checkpoints independientes |
-| `scripts/verify_idempotent_replay.py` | 2/2 shards validados, sin duplicados y sin cambios de checkpoints |
-
-Los scripts de recuperación y el productor auxiliar alteran el estado del laboratorio de pruebas. Ejecutarlos únicamente de forma controlada, después de comprobar el JOIN de la ventana principal; no repetirlos sobre datos conservados sin revisar sus efectos.
-
-#### Regresión del productor y prueba funcional de UUID (30/11)
-
-```powershell
-python -m unittest discover -s tests -p "test_producer_flink.py" -v
-python -m py_compile scripts/consumer_kinesis_postgres.py
-```
-
-Resultado: **10/10 tests unitarios** del productor original, sin errores ni fallos; compilación sintáctica correcta del consumidor. Los tests cubren el contrato original del productor.
-
-Se ejecutó adicionalmente la función real `persist_valid_record()` contra un PostgreSQL temporal aislado, usando `ingestion_app` y registros Kinesis sintéticos. Se probaron secuencias nuevas y repetidas, un UUID repetido desde otro shard con contenido diferente, avance independiente de checkpoints, conservación del contenido original y procesamiento posterior.
-
-Resultado: **11/11 validaciones**, dos filas persistidas, dos UUID únicos, checkpoint del shard 0 = 102 y del shard 1 = 200. El contenedor, volumen anónimo y variables de prueba se eliminaron. La prueba funcional se ejecutó mediante un bloque Python sobre PostgreSQL temporal aislado.
-
-### Vista materializada y refresco periódico
-
-`analytics.mv_transactions` transforma los datos RAW en campos analíticos tipados. Tiene un índice único por `(stream_name, transaction_id)` que permite el refresco concurrente. El usuario de refresco utiliza permisos específicos y no es superusuario.
-
-Después de procesar los eventos, ejecutar un refresco único:
-
-```powershell
-python scripts/refresh_materialized_view.py
-```
-
-Para el modo periódico, utilizar otra terminal con el entorno virtual activo:
-
-```powershell
-python scripts/refresh_materialized_view.py --loop
-```
-
-El script utiliza `REFRESH MATERIALIZED VIEW CONCURRENTLY analytics.mv_transactions` e intervalo `MV_REFRESH_INTERVAL_SECONDS=60`. Se comprobó el refresco concurrente y tres ejecuciones periódicas exitosas; se detuvo el loop con Ctrl+C. Esta programación es un proceso manual del laboratorio, no un servicio de alta disponibilidad ni una programación administrada de Redshift.
-
-#### Diferencias con el refresco de Amazon Redshift
-
-| Aspecto | PostgreSQL del laboratorio | Redshift Serverless (diseño AWS de referencia) |
+| Columna | Tipo | Contenido |
 |---|---|---|
-| Ingesta caliente | Consumidor Python/Boto3 escribe en RAW | Ingesta nativa desde Kinesis mediante una vista materializada de streaming |
-| Refresco | `REFRESH MATERIALIZED VIEW CONCURRENTLY` desde un script Python periódico | Refresco manual o automático con `AUTO REFRESH YES`, cuando se configura |
-| Cálculo | Reejecuta la consulta de la vista; `CONCURRENTLY` permite lecturas durante el refresco, no equivale a mantenimiento incremental de la consulta | El motor puede mantener vistas de forma incremental según su definición; las vistas de streaming deben admitir ese mantenimiento |
-| Alcance en esta entrega | Implementado y probado en PostgreSQL | Comparación conceptual: solo se validó Terraform, sin crear ni refrescar vistas en Redshift real |
+| `kind` | string, obligatorio | `late` o `invalid` |
+| `reason` | string, obligatorio | Motivo del rechazo |
+| `transaction_id` | string, opcional | Nulo si el payload no lo trae válido |
+| `event_time` | timestamp, opcional | Event time UTC, si se pudo parsear |
+| `processed_at` | timestamp, obligatorio | Momento de procesamiento |
+| `raw_payload` | string, obligatorio | Payload original |
+| `event_type` | string, opcional | Tipo, si se pudo leer |
+| `amount` | double, opcional | Importe, si se pudo leer |
 
-La ingesta de streaming de Redshift no requiere S3 como etapa intermedia: al refrescar su vista materializada, el servicio consume registros del stream. No todas las definiciones de vistas admiten refresco incremental y el refresco automático no implica una latencia fija garantizada. El intervalo de 60 segundos de nuestro script corresponde exclusivamente al laboratorio PostgreSQL. Referencias oficiales de AWS: [Streaming ingestion to a materialized view](https://docs.aws.amazon.com/redshift/latest/dg/materialized-view-streaming-ingestion.html), [Refreshing a materialized view](https://docs.aws.amazon.com/redshift/latest/dg/materialized-view-refresh.html) y [Getting started with Kinesis streaming ingestion](https://docs.aws.amazon.com/en_en/redshift/latest/dg/materialized-view-streaming-ingestion-getting-started.html).
+`sql/iceberg/01_transaction_metrics.sql` y `sql/iceberg/02_quarantine_tables.sql` documentan el DDL equivalente en Spark SQL. Una prueba (`tests/test_iceberg_ddl.py`) lo contrasta con los esquemas Java; el DDL no se ejecutó, porque las tablas las crea el job.
 
-### Monitoreo de lag y freshness
+### 10.4 Configuración del job
 
-La vista expone `ingestion_lag_seconds` y `end_to_end_latency_seconds`. La primera métrica mide la demora desde la llegada aproximada a Kinesis hasta la persistencia en PostgreSQL; la segunda incluye el tiempo desde el timestamp del evento hasta su persistencia. El lag y la latencia se expresan en segundos.
+`JobSettings.java` lee variables opcionales; vacías, rigen los valores por defecto. Compose las pasa a ambos servicios Flink; se leen al ejecutar `flink run`, por lo que un cambio exige recrear el JobManager y reenviar el job.
 
-Consulta ejecutada sobre la vista (PostgreSQL; evidencia 28):
+| Variable | Por defecto | Uso |
+|---|---|---|
+| `FLINK_WINDOW_SECONDS` | 60 | Ventana tumbling |
+| `FLINK_WATERMARK_SECONDS` | 10 | Desorden tolerado |
+| `FLINK_IDLENESS_SECONDS` | 30 | Inactividad de un shard |
+| `FLINK_ALLOWED_LATENESS_SECONDS` | 0 | Tolerancia después del cierre |
+| `FLINK_DEDUP_TTL_HOURS` | 24 | Horizonte de deduplicación |
+| `FLINK_CHECKPOINT_INTERVAL_SECONDS` | 60 | Intervalo de checkpoints |
+| `FLINK_LATE_TABLE`, `FLINK_INVALID_TABLE` | `late_events`, `invalid_events` | Tablas de cuarentena |
 
-```sql
-SELECT event_type,
-       COUNT(*) AS total_events,
-       ROUND(AVG(ingestion_lag_seconds)::numeric, 2) AS avg_ingestion_lag_s,
-       ROUND(MAX(ingestion_lag_seconds)::numeric, 2) AS max_ingestion_lag_s,
-       ROUND(AVG(end_to_end_latency_seconds)::numeric, 2) AS avg_e2e_latency_s,
-       ROUND(MAX(end_to_end_latency_seconds)::numeric, 2) AS max_e2e_latency_s
-FROM analytics.mv_transactions
-GROUP BY event_type
-ORDER BY event_type;
+Paralelismo 1 (fuente, operadores y sinks), backend de estado HashMap, checkpoints `exactly_once` cada 60 s (timeout 120 s, uno concurrente) en el volumen `flink_checkpoints`, retenidos al cancelar. El dimensionamiento (2 shards, 24 h de retención, paralelismo) se justifica en el DAAT. Los productores generan el mismo contrato con `--window-seconds`, `--watermark-seconds` y `--late-margin-seconds`, que deben coincidir con estos valores.
+
+**Métricas del job.** `validEvents`, `invalidEvents`, `duplicateEventsDiscarded` y `lateEvents`, visibles en la Flink UI y en la API REST.
+
+### 10.5 Productor
+
+`producer/capstone_producer.py` genera lotes deterministas (`--seed`, `--base-time`) con casos controlados: válidos, duplicados exactos, fuera de orden dentro del desorden tolerado, tardíos, siete tipos de inválidos y eventos de avance. `--partition-key` reparte por `transaction_id` (ambos shards), por `user_id` o concentra en un shard (`fixed`).
+
+En modo `publish`, el endpoint se construye como `http://127.0.0.1:<puerto>`; se rechazan proyectos históricos protegidos, perfiles y tokens AWS heredados, credenciales no ficticias y región o endpoints discordantes; se exige un único contenedor LocalStack saludable del proyecto y la cuenta STS local. No hay reintentos automáticos. `scripts/publish_manifest.py` publica un manifiesto ya generado (por ejemplo, el duplicado exacto de una transacción) con los mismos controles.
+
+## 11. Consistencia, deduplicación y conciliación
+
+### 11.1 Rama analítica: consumidor continuo
+
+**Qué problema resuelve.** La rama analítica necesita que cada evento válido llegue a PostgreSQL una sola vez, aunque el consumidor se detenga, falle a mitad de un lote o vuelva a leer registros. En la Pre-entrega 06 esta rama era un script por lotes; para el Capstone se convirtió en un servicio continuo, capaz de reintentar ante errores transitorios, detenerse ordenadamente y retomar desde donde quedó.
+
+**Cómo funciona.** El consumidor lee cada shard con GetRecords y, por cada respuesta, abre **una sola transacción** que guarda los eventos válidos, los rechazados con su motivo y la posición del último registro leído (checkpoint). Si algo falla antes del commit, no queda nada a medias: ni eventos sin checkpoint ni checkpoint sin eventos. Al reiniciarse, retoma desde el checkpoint persistido y, si vuelve a leer registros ya guardados, las restricciones únicas de PostgreSQL los descartan.
+
+**Implicación para la integridad.** La lectura de Kinesis es *al menos una vez* (un registro puede leerse más de una vez), pero la escritura es idempotente: el resultado en PostgreSQL es el mismo que si cada registro se hubiera procesado una única vez. Los inválidos no se descartan en silencio: quedan en `kinesis_rejected_events` con los bytes originales, para auditarlos.
+
+| Aspecto | Implementación |
+|---|---|
+| Bucle | Un proceso recorre todos los shards y reutiliza `NextShardIterator`; pausa configurable ≥ 0,2 s; shards redescubiertos periódicamente |
+| Posición inicial | `AFTER_SEQUENCE_NUMBER` desde el checkpoint persistido; `TRIM_HORIZON` si no existe |
+| Transacción | Por cada respuesta de GetRecords: válidos (`kinesis_events`), inválidos con motivo, bytes crudos y posición (`kinesis_rejected_events`) y checkpoint del último registro, en una sola transacción; checkpoint monótono con `FOR UPDATE` |
+| Fallo o resultado incierto | Se descarta la posición en memoria y se relee el checkpoint persistido; lo ya confirmado se omite y el resto se reinserta sin duplicar |
+| Idempotencia | `ON CONFLICT DO NOTHING` por (stream, shard, secuencia) y por (stream, `transaction_id`) |
+| Reintentos | Errores transitorios: backoff exponencial con jitter y límite de intentos consecutivos; al agotarse, salida 75. Límite de cupo de GetRecords: backoff solo para ese shard |
+| Errores permanentes | Stream inexistente, acceso denegado, SQLSTATE 28/42/22/23, configuración: salida 78, sin descartar registros |
+| Detención | SIGTERM: termina la transacción en curso y sale con 0 (`stop_grace_period` 30 s) |
+| Instancia única | Candado consultivo por stream (`pg_try_advisory_lock`) |
+| Aislamiento | Solo loopback con puerto explícito o red Compose; rechaza otros destinos, HTTPS, credenciales en la URL, proxies o un usuario distinto de `ingestion_app`; verifica la cuenta STS local |
+
+El JSONB conserva todos los campos; `transaction_id` y `timestamp` se guardan en forma canónica (UUID en minúsculas, UTC truncado a microsegundos), igual que en el contrato, para que la vista y Flink agrupen igual.
+
+**Vista y refresco.** `analytics.mv_transactions` se refresca con `REFRESH MATERIALIZED VIEW CONCURRENTLY` cada 30 s (`scripts/refresh_materialized_view.py`, rol `mv_refresh_app`), con un candado consultivo que evita refrescos simultáneos. El refresco y su fila `OK` en `analytics.mv_refresh_log` (filas y máximo `arrival_timestamp`) ocurren en la misma transacción; un fallo se registra como `FAILED` con su SQLSTATE.
+
+### 11.2 Deduplicación y sus límites
+
+**Qué problema resuelve.** Un mismo evento puede aparecer más de una vez: porque el productor lo reenvía (duplicado de origen) o porque un lector vuelve a procesar registros tras una falla (relectura). Si no se controla, una transacción se contaría dos veces en los importes agregados.
+
+**Cómo se resuelve en cada rama.** Las dos ramas deduplican por `transaction_id`, pero con mecanismos distintos. Flink recuerda los identificadores vistos en su estado, antes de agregar, y protege ese estado con checkpoints. PostgreSQL lo resuelve con restricciones únicas que no vencen. La diferencia de alcance entre ambos mecanismos es la principal limitación a tener en cuenta:
+
+| Mecanismo | Alcance | Límite |
+|---|---|---|
+| Flink: `ValueState` por `transaction_id` | Descarta duplicados antes de agregar y antes de la cuarentena de tardíos | TTL de 24 h en **tiempo de procesamiento** desde la última escritura (`OnCreateAndWrite`, `NeverReturnExpired`) |
+| Checkpoints de Flink | El estado de deduplicación y el de las ventanas abiertas se restauran con el checkpoint | Un reinicio **sin** restaurar estado pierde el historial y vuelve a aceptar los eventos releídos |
+| PostgreSQL: restricción única (stream, `transaction_id`) | Persistente; no vence | Solo protege la rama analítica |
+| PostgreSQL: restricción única (stream, shard, secuencia) | Hace idempotente la relectura del mismo registro | — |
+
+**Qué significa el TTL de 24 h.** La retención de Kinesis (24 h) limita cuánto tiempo puede **releerse** un registro desde el stream; no impide que un productor **vuelva a publicar** el mismo `transaction_id` más tarde. Si eso ocurre después de que venció la entrada en el estado de Flink, Flink lo agrega como nuevo mientras PostgreSQL lo descarta por su restricción única: las ramas divergen y la conciliación lo informa como `MISMATCH`. Igualar ambos horizontes exigiría un estado de duración ilimitada o una deduplicación persistente en el sink de Iceberg (por ejemplo, con upsert); se analiza en el DAAT.
+
+**Qué garantiza el sistema.** Iceberg confirma los archivos de datos en cada checkpoint completado (modo `exactly_once`), de modo que una recuperación desde checkpoint no duplica filas; PostgreSQL es un sink idempotente por sus restricciones y su checkpoint transaccional. Con estos mecanismos, las pruebas de duplicados, fallas y replay no produjeron pérdidas ni duplicaciones. No se afirma un exactly-once global e ilimitado: los límites son el horizonte del TTL, el watermark no restaurado (sección 12.3) y la ausencia de transacciones entre ramas.
+
+### 11.3 Conciliación híbrida (`app/reconcile_batch.py`)
+
+**Qué es.** Una comparación, ventana por ventana y tipo por tipo, entre la rama analítica (PostgreSQL) y la rama histórica (Iceberg), hecha en DuckDB, que lee las dos fuentes en la misma sesión. Si se le da el manifiesto del lote, compara además ambas ramas contra los resultados esperados calculados de forma independiente. Que las ramas coincidan entre sí no alcanza: podrían estar mal las dos de la misma manera.
+
+**Por qué es necesaria.** Las dos ramas procesan el mismo stream con tecnologías, ritmos y reglas de cierre distintos. La conciliación es la forma de demostrar, con datos y no solo con la ausencia de errores, que ambas representan las mismas transacciones, y de detectar cuándo no lo hacen.
+
+**Regla**, para cada ventana cerrada y cada tipo de evento:
+
+```text
+PostgreSQL = Iceberg transaction_metrics + Iceberg late_events
 ```
 
-Como control adicional de freshness y de sincronización RAW/MV, se ejecutó la siguiente consulta (evidencia 29). La antigüedad desde el último evento y la antigüedad desde su última ingesta son indicadores distintos; elegir explícitamente cuál se utiliza para cada SLA:
+**Por qué se suman los tardíos.** PostgreSQL inserta todo evento válido, llegue cuando llegue. Flink, en cambio, no reabre una ventana que el watermark ya cerró, y desvía esos eventos a `late_events`. Sin sumarlos, cualquier ventana con tardíos daría una diferencia que no es un error. Por la misma razón solo se concilian ventanas cerradas: en una ventana abierta, PostgreSQL ya tiene eventos que Iceberg todavía no emitió.
 
-```sql
-SELECT NOW() AS query_time,
-       MAX(event_time) AS latest_event_time,
-       ROUND(EXTRACT(EPOCH FROM (NOW() - MAX(event_time)))::numeric, 2) AS freshness_seconds,
-       COUNT(*) AS mv_events,
-       (SELECT COUNT(*) FROM analytics.kinesis_events) AS raw_events
-FROM analytics.mv_transactions;
-```
+**Cómo funciona.**
 
-**Resultados observados en la prueba inicial (29/11):**
+- **Fuentes.** PostgreSQL con el rol `duckdb_app`, ATTACH `READ_ONLY` y sesión de solo lectura (contraseña tomada solo de `.env`). Iceberg desde la metadata vigente registrada en el catálogo JDBC, con credenciales S3 ficticias explícitas. Solo se aceptan endpoints loopback.
+- **Ventanas.** Tumbling de 60 s alineadas al epoch en UTC, como en Flink. El universo `[--window-from, --window-to)` debe terminar antes de la primera ventana abierta.
+- **Contra lo esperado.** Con `--manifest` y `--expected-txt`, compara ambas ramas con el cálculo independiente: que coincidan entre sí no alcanza, porque podrían estar mal las dos de la misma manera. Los eventos de avance se excluyen por `transaction_id` mientras su ventana sigue abierta.
+- **Grupos ausentes.** Las claves salen de la unión de todas las fuentes, nunca de un INNER JOIN; una ausencia prevista (por ejemplo, una ventana solo con tardíos) no es error.
+- **Importes y promedios.** Cada importe `double` de Iceberg se redondea a centavos y se convierte a `DECIMAL(18,2)` antes de sumar. Los promedios son ponderados (importe total / conteo total, nunca promedio de promedios) y se comparan a centavos.
+- **Frescura y estabilidad.** Informa el último refresco OK de la vista y lo compara con las filas y el máximo `arrival_timestamp` visibles. Compara los snapshots y la vista antes y después de leer.
 
-| Tipo | Lag promedio de ingesta (s) | Latencia promedio end-to-end (s) |
-|---|---:|---:|
-| PURCHASE | 739,53 | 855,40 |
-| REFUND | 739,51 | 860,41 |
+| Estado | Significado | Salida |
+|---|---|---|
+| `OK` | Diferencia 0 en conteo e importe, presencia coherente y, con manifiesto, igual al esperado | 0 |
+| `MISMATCH` | Diferencia entre ramas, contra el esperado, de presencia, de frescura o en un evento de avance | 1 |
+| `UNSTABLE` o error | Datos cambiando durante la lectura, configuración o conexión inválida | 2 |
+| `SPLIT` | Las ramas coinciden, pero una ventana y tipo tiene más de una fila en `transaction_metrics` (agregado parcial) | 3 |
 
-Freshness observada: **1331,90 s** (evidencia 29); RAW = 6 y MV = 6 en el momento del control. Los tiempos incluyen esperas de ejecución manual.
+El estado global sigue la precedencia `UNSTABLE` > `MISMATCH` > `SPLIT` > `OK`. Un agregado parcial no siempre se informa como `SPLIT`: si las filas adicionales suman lo mismo que PostgreSQL, el grupo queda en `SPLIT`; si además falla alguna regla de conteo, importe, promedio, presencia o esperado (por ejemplo, porque parte de los eventos de esa ventana todavía no se emitió), el grupo se informa como `MISMATCH`, que tiene precedencia. En ambos casos el JSON conserva la cantidad de filas (`metrics_rows`).
 
-### Integración analítica de PostgreSQL e Iceberg con DuckDB
+El JSON de salida registra versiones de DuckDB y extensiones, universo, snapshots y archivos de metadata, estado de la vista, hash de los manifiestos y cada grupo comparado.
 
-El script `app/query_integrated.py` usa las extensiones `postgres`, `httpfs` e `iceberg`. Adjunta PostgreSQL con `ATTACH` en modo `READ_ONLY` usando `duckdb_app`, obtiene la referencia vigente de metadatos desde `public.iceberg_tables` y configura S3 con endpoint `localhost:4566`, estilo path, sin SSL y credenciales ficticias. Consulta Iceberg con `iceberg_scan` y agrega la rama caliente por la misma ventana y tipo de evento.
+**Cómo comprobar que la conciliación detecta errores**, sin modificar el laboratorio (con el lote de la sección 9):
 
-Se realiza un **FULL OUTER JOIN** por `window_start`, `window_end` y `event_type`, normalizando las fechas a UTC y comparando cantidad, suma y promedio con tolerancia decimal. Así se pueden detectar grupos ausentes en cualquiera de las ramas y diferencias de valores, sin ocultarlas mediante un INNER JOIN.
+1. **Caso OK:** el comando de la sección 9.9.
+2. **Otra selección UTC:** `--window-from 2026-12-09T09:00:00-03:00` equivale a 12:00 UTC y deja fuera la ventana 11:59; las fechas se aceptan con cualquier zona y se normalizan a UTC.
+3. **MISMATCH sobre datos reales:** sin `--manifest` y con `--window-to 2026-12-09T12:03:00Z`, el universo incluye la ventana abierta 12:02, cuyos eventos de avance están en PostgreSQL y no en Iceberg.
+4. **Grupo ausente, grupo adicional, diferencia de conteo o de un centavo y `SPLIT`:** se simulan en `tests/test_reconcile_batch.py` sobre tablas temporales de DuckDB, con la misma consulta SQL (`sql/validation/reconcile_batch.sql`).
 
-Después del checkpoint de Iceberg, el consumo RAW y el refresco de la vista, ejecutar el script con el inicio UTC de la ventana generada en la prueba actual. El comando validado para la ventana histórica del 29/11 fue:
+### 11.4 Granularidad de los datos
+
+Las cantidades de cada nivel no son equivalentes. En la corrida definitiva gen5b:
+
+| Nivel | Cantidad | Observación |
+|---|---|---|
+| Registros publicados en Kinesis | 91 | 4 manifiestos: `lote-01` 60, `lote-02` 16, duplicado de recuperación 1, `lote-03` 14 |
+| Registros crudos en Bronze | 91 en 19 objetos | Incluye duplicados e inválidos; 16243 bytes, igual a los manifiestos |
+| Composición de lo publicado | 60 válidos, 6 fuera de orden, 5 tardíos, 6 de avance, 7 duplicados, 7 inválidos | Casos del manifiesto |
+| Transacciones válidas únicas (`kinesis_events`) | 77 | 60 + 6 + 5 + 6; los 7 duplicados no generan filas |
+| Registros rechazados (`kinesis_rejected_events` / `invalid_events`) | 7 / 7 | Uno por tipo de inválido |
+| Eventos tardíos (`late_events`) | 5 | Ventanas ya cerradas por el watermark |
+| Transacciones agregadas en `transaction_metrics` | 70 | Representadas en **11 filas** (una por ventana y tipo) |
+| Grupos de conciliación | 12 | 11 con agregado y uno (11:59 PURCHASE) solo con tardíos |
+| PostgreSQL dentro del universo conciliado | 75 | 77 menos los 2 eventos de avance de la ventana abierta 12:06 |
+
+Totales conciliados: PostgreSQL 75 / 199800.51 = Iceberg 70 / 186103.89 + tardíos 5 / 13696.62.
+
+## 12. Observabilidad y recuperación
+
+### 12.1 Medidas
+
+| Medida | Qué mide | Dónde |
+|---|---|---|
+| Lag de ingesta | `arrival_timestamp` (instante del INSERT en PostgreSQL) − `ApproximateArrivalTimestamp` de Kinesis, por evento | `kinesis_events`; `ingestion_lag_seconds` en la vista; consulta de la sección 9.10 |
+| Atraso del consumidor | Distancia a la punta de cada shard (`MillisBehindLatest`) | Log JSON del consumidor, cada 30 s por shard |
+| Checkpoints de Flink | Completados, fallidos, en curso, duración y tamaño | Flink UI y `GET /jobs/<id>/checkpoints` |
+| Excepciones y reinicios de Flink | Historial de excepciones del job | Flink UI y `GET /jobs/<id>/exceptions` |
+| Frescura de la vista | Fin del refresco − máximo `arrival_timestamp` visible | `mv_refresh_log`, log del refresco y conciliación |
+| Latencia de extremo a extremo | `arrival_timestamp` − event time | Log del consumidor; `end_to_end_latency_seconds` en la vista |
+
+**Cómo se genera `arrival_timestamp`.** No lo envía el consumidor: es el valor por defecto de la columna, `DEFAULT clock_timestamp()` (`sql/preentrega06.sql`), es decir, el reloj del servidor PostgreSQL en el instante en que se ejecuta cada INSERT. Ese INSERT ocurre dentro de la transacción del lote, que también guarda los rechazados y el checkpoint; la fila se vuelve visible para otras sesiones recién con el **commit**, unos instantes después. Por eso el lag de ingesta mide hasta la inserción, no hasta el commit efectivo, y la diferencia entre ambos es la duración del resto de la transacción.
+
+El consumidor registra por lote y cada 30 s por shard: leídos, insertados, duplicados, rechazados, checkpoint, `MillisBehindLatest`, reintentos, errores, limitaciones de cupo, iteradores vencidos y resincronizaciones. Nunca registra payloads, `transaction_id` ni credenciales.
+
+`end_to_end_latency_seconds` incluye el atraso deliberado de los eventos sintéticos (fuera de orden, tardíos y fechas fijas del lote): en estas pruebas no mide la latencia del pipeline. La medida representativa es el lag de ingesta.
+
+**Lectura compartida del stream.** Flink, Firehose y el consumidor leen el mismo stream sin Enhanced Fan-Out y comparten el cupo de lectura por shard (en Kinesis Data Streams, 5 GetRecords/s y 2 MB/s por shard). El consumidor trata la limitación por shard sin cortar la vuelta. La limitación es esperable también en AWS; sus frecuencias medidas en LocalStack no se extrapolan. El análisis de saturación y hot shards se desarrolla en el DAAT.
+
+### 12.2 Recuperación de Flink
+
+**Qué problema resuelve.** El job guarda en memoria información que no está en ninguna tabla: las ventanas todavía abiertas y los identificadores ya vistos para deduplicar. Si el proceso falla y arranca de cero, esas ventanas se perderían o quedarían incompletas, y los eventos releídos volverían a contarse.
+
+**Cómo funciona.** Cada 60 s Flink toma un checkpoint: una copia consistente del estado y de la posición de lectura en cada shard, guardada en un volumen persistente. Iceberg confirma los archivos de datos en ese mismo momento. Ante una falla, el job vuelve al último checkpoint completado y relee el stream desde la posición registrada, de modo que ni pierde ni duplica lo ya confirmado. Las pruebas de la sección 14 demostraron ambos caminos: la recuperación automática tras la caída del TaskManager y la restauración manual en un job nuevo.
+
+- **Estrategia de reinicio** (configurada en el JobManager): `exponential-delay` de 5 s a 60 s, multiplicador 2.0, jitter 0.1, hasta 5 reintentos consecutivos; tras 5 min sin fallas, el contador vuelve a cero.
+- **Falla del TaskManager.** El job pasa por RESTARTING y se recupera solo desde el último checkpoint completado, con el mismo JobID. Sin HA del JobManager y con un único TaskManager, espera hasta que el TaskManager vuelve.
+- **Restauración manual.** Para reemplazar el job conservando su estado:
+  1. Tomar el último checkpoint completado (`GET /jobs/<id>/checkpoints`) y confirmar que se retiene al cancelar.
+  2. Cancelar solo el job del laboratorio (`PATCH /jobs/<id>?mode=cancel`).
+  3. Verificar que `chk-<n>/_metadata` sea legible en el volumen.
+  4. Ejecutar `Submit-CapstoneFlinkJob.ps1` en modo `Plan` y luego `Submit`, ambos con `-RestoreFromCheckpoint /opt/flink/checkpoints/<id>/chk-<n>`.
+
+  El script acepta solo rutas `chk-<n>` con metadatos legibles, usa el modo `no_claim`, nunca habilita `allowNonRestoredState` y rechaza la restauración si hay un job activo.
+
+### 12.3 Watermark después de restaurar
+
+El estado de deduplicación y el de las ventanas abiertas se restauran; **el watermark no**: se regenera a partir de los registros nuevos. Hasta que vuelve a avanzar, un evento de una ventana ya emitida no se clasifica como tardío y genera otra fila en `transaction_metrics`. La conciliación lo detecta como `SPLIT` si los totales coinciden, o como `MISMATCH` si además hay diferencias (sección 11.3).
+
+Procedimiento obligatorio en las pruebas después de una restauración: publicar eventos válidos de avance en ambos shards antes de cualquier tardío intencional, verificar que el watermark alcance el umbral que cierra las ventanas correspondientes, contabilizar esos eventos en el manifiesto y en los esperados, y usar `SPLIT` como control adicional. Este procedimiento controla el escenario de prueba, pero no elimina el riesgo en producción; las alternativas se analizan en el DAAT.
+
+### 12.4 Recuperación y replay del consumidor
+
+En la rama analítica, la recuperación descansa en el diseño descrito en la sección 11.1: como los datos y el checkpoint se confirman juntos, reiniciar el consumidor es seguro. La prueba de replay va un paso más allá: fuerza deliberadamente la relectura de registros ya procesados y comprueba que no generen filas nuevas.
+
+- **Reinicio o terminación abrupta.** El consumidor retoma con `AFTER_SEQUENCE_NUMBER` desde los checkpoints persistidos.
+- **Replay controlado.** `scripts/verify_idempotent_replay.py` exige el consumidor detenido (toma su mismo candado), respalda los checkpoints en `--backup-dir` (fuera del repositorio), relee desde la posición de cada checkpoint con `AT_SEQUENCE_NUMBER` y aprueba solo si ambos shards no generan filas nuevas. Los conteos se hacen con una conexión de auditoría separada, de solo lectura, con el usuario administrador local; `ingestion_app` conserva únicamente sus permisos de inserción.
+
+**Prerrequisitos del replay.**
+
+- Sesión del laboratorio inicializada (sección 9.3) y `.env` completo: el script toma de allí el endpoint, el puerto y las credenciales de `ingestion_app` y del usuario administrador para la conexión de auditoría.
+- Consumidor detenido: si sigue activo, el script no obtiene el candado y termina sin leer ni escribir.
+- `--backup-dir` debe ser una carpeta **existente** y **fuera del repositorio**; en caso contrario el script termina con código 1 antes de conectarse. El respaldo se escribe en un archivo nuevo con fecha (`replay-checkpoints-backup-<UTC>.json`) y nunca sobrescribe uno anterior. `New-Item` sin `-Force` falla si la carpeta ya existe: para un segundo replay se usa otra carpeta.
 
 ```powershell
-python .\app\query_integrated.py "2026-11-29T20:52:00Z"
+docker compose --profile pipeline stop ingest-consumer;           Assert-LastExit 'Detención del consumidor'
+New-Item -ItemType Directory -Path "$Ev\replay-backup-1" | Out-Null
+& $Py -I -B scripts\verify_idempotent_replay.py --backup-dir "$Ev\replay-backup-1"
+$ReplayCode = $LASTEXITCODE                                       # 0 = idempotencia validada; 1 = fallo
+docker compose --profile pipeline start ingest-consumer;          Assert-LastExit 'Reinicio del consumidor'
+if ($ReplayCode -ne 0) { throw "El replay terminó con código $ReplayCode. Revisar su salida antes de continuar." }
 ```
 
-En una ejecución nueva sustituir la fecha por la ventana cerrada correspondiente; no esperar que la ventana histórica exista en un entorno vacío.
+El consumidor se reinicia aunque el replay falle, porque el script libera su candado al terminar; el código del replay se evalúa después.
 
-**Resultados verificados — 2026-11-29 20:52:00 a 20:53:00 UTC:**
+## 13. Seguridad y control de costos
 
-| Tipo | Cantidad Iceberg / PostgreSQL | Total (ARS) Iceberg / PostgreSQL | Promedio (ARS) Iceberg / PostgreSQL |
-|---|---:|---:|---:|
-| PURCHASE | 3 / 3 | 600 / 600 | 200 / 200 |
-| REFUND | 2 / 2 | 200 / 200 | 100 / 100 |
+A lo largo de las pre-entregas, la documentación incluyó, además del funcionamiento, la gestión de costos, la limpieza del entorno y el manejo de credenciales. En el Capstone se mantienen tres preocupaciones: no exponer credenciales, no operar por accidente sobre una cuenta AWS real y no dejar servicios facturables encendidos. Se traducen en estos criterios:
 
-Dos filas comparadas, consistencia entre ramas `OK`. La ventana incluye cinco eventos (tres PURCHASE de 100, 200 y 300; dos REFUND de 50 y 150). El sexto evento, PURCHASE de 10 a las 20:53:20 UTC, pertenece a otra ventana y se utilizó para avanzar el watermark. La prueba de consistencia se realizó antes de los eventos auxiliares de recuperación y distribución.
+- **Laboratorio aislado.** Todo se ejecuta en LocalStack y en contenedores locales, con endpoints de loopback, credenciales ficticias y un proyecto Docker independiente por ejecución.
+- **Protección contra AWS real.** Los scripts y herramientas rechazan perfiles, tokens o endpoints AWS heredados y exigen la cuenta local de LocalStack antes de operar; el despliegue audita cada URL del plan. Las definiciones AWS solo se validan con `terraform validate`, sin backend remoto ni credenciales (sección 15).
+- **Nada sensible en el repositorio.** `.env`, estados y planes Terraform, credenciales, JAR, `.venv` y cachés están excluidos; los registros de ejecución se guardan fuera del repositorio. Los estados y planes se tratan como potencialmente sensibles: pueden contener identificadores, configuración y valores de los recursos. La auditoría de secretos del árbol vigente y del historial del repositorio no detectó credenciales reales; algunas capturas históricas de las pre-entregas muestran identificadores de cuenta AWS e información personal, que no constituyen secretos.
+- **Mínimo privilegio.** Roles PostgreSQL separados por función y políticas IAM acotadas a recursos concretos, con las excepciones justificadas más abajo.
+- **Validar no es desplegar.** Que Terraform valide la arquitectura AWS no implica que funcione en una cuenta real ni que tenga costo cero: un `apply` sobre `terraform/environments/dev` crearía recursos facturables mientras permanezcan activos, como la aplicación de Managed Service for Apache Flink, el workgroup de Redshift Serverless, los shards de Kinesis, Firehose y el almacenamiento en S3. Antes de cualquier despliegue futuro habría que revisar el plan completo y planificar la detención o eliminación de esos recursos al terminar. El análisis de costos se desarrolla en el DAAT, con fuentes vigentes.
+- **Recursos de etapas anteriores.** El Capstone no creó recursos en AWS. Los recursos conservados de las pre-entregas se describen en [README_PREENTREGAS.md](README_PREENTREGAS.md) y su facturación se revisa de manera independiente; no se afirma un costo AWS nulo.
+- **Evidencias primero, apagado después.** Antes de detener un laboratorio se resguardan sus evidencias fuera de Docker, y se detiene con `stop`, nunca con `down -v` (sección 16).
 
-### Variante AWS — Terraform Redshift Serverless e IAM
+**Secretos y artefactos.** `.env`, estados y planes Terraform, archivos de credenciales, JAR, `.venv` y cachés están excluidos del control de versiones. Las contraseñas llegan a los contenedores en tiempo de ejecución; los scripts y herramientas no las aceptan como argumentos ni las registran. Los estados, planes y registros de ejecución se guardan fuera del repositorio.
 
-Se incorporó `modules/redshift/` al entorno `environments/dev/`, con variables, recursos, rol IAM y outputs condicionales. Se conserva la variante AWS de Flink y Glue de la Pre-entrega 05.
+**Aislamiento del laboratorio.** Los scripts y herramientas Python operan solo contra `127.0.0.1` con puerto explícito o contra la red Compose, con credenciales ficticias, metadata EC2, FIPS y dualstack deshabilitados, perfiles y endpoints AWS heredados retirados, y la cuenta STS local `000000000000` como condición previa. El despliegue audita cada URL del override y del plan antes de aplicar; ninguna operación del laboratorio admite un fallback a AWS real.
 
-| Configuración | Valor |
+**Roles de PostgreSQL** (8 roles, 4 con login, ninguno superusuario):
+
+| Rol de login (hereda de) | Uso | Permisos efectivos comprobados |
+|---|---|---|
+| `ingestion_app` (`ingestion_writer`) | Consumidor | INSERT en `kinesis_events` y `kinesis_rejected_events`; SELECT solo de las columnas de posición (stream, shard, secuencia) de `kinesis_events`; SELECT, INSERT y UPDATE en `kinesis_checkpoints`; sin lectura del payload ni de los rechazados |
+| `mv_refresh_app` (`mv_refresh_owner`) | Refresco de la vista | REFRESH de `mv_transactions` (propietario heredado), lectura de `kinesis_events` necesaria para el REFRESH e INSERT en `mv_refresh_log`; no puede `SET ROLE` al propietario |
+| `duckdb_app` (`duckdb_reader`) | Conciliación | SELECT de `mv_transactions`, `mv_refresh_log` y del catálogo `public.iceberg_tables`; denegado sobre tablas de ingesta, escritura, REFRESH y CREATE |
+| `lakehouse_user` | Catálogo JDBC de Flink | SELECT, INSERT, UPDATE y DELETE en `public.iceberg_tables` y `public.iceberg_namespace_properties`; sin CREATE en `public` |
+
+`analytics_reader` es un rol de lectura sin login (`mv_transactions` y `mv_refresh_log`). El usuario administrador solo inicializa la base y, localmente, ejecuta la conexión de auditoría del replay.
+
+**Contenedores del perfil `pipeline`.** Usuario sin privilegios (uid 10001), sistema de archivos de solo lectura con `/tmp` en tmpfs, `cap_drop: ALL`, `no-new-privileges`, sin puertos publicados y contexto de construcción por lista blanca. Las imágenes base (LocalStack, PostgreSQL, Flink de la imagen propia y Python) están fijadas por digest, y el driver JDBC se descarga con SHA256 verificado.
+
+**IAM en AWS (mínimo privilegio).** Las políticas se acotan a ARN concretos (stream, bucket y prefijos, base y tablas de Glue, aplicación de Flink). Se conservan **cinco declaraciones** con `Resource = "*"`, que suman **seis acciones**:
+
+| Declaración | Acciones | Política / destinatario | Justificación |
+|---|---|---|---|
+| `KinesisListStreams` | `kinesis:ListStreams` | Rol de servicio de Redshift (`terraform/modules/redshift/iam.tf`) | Listado sin tipo de recurso; figura en la política oficial de Streaming Ingestion. La lectura de datos está acotada al ARN del stream |
+| `AthenaConsoleLists` | `athena:ListWorkGroups`, `athena:ListDataCatalogs` | Grupo humano `data-engineering-lab` (`terraform/environments/dev/athena_query_iam.tf`) | Listados de consola sin tipo de recurso |
+| `ListFlinkApplications` | `kinesisanalytics:ListApplications` | Grupo de gestión de Flink (`terraform/environments/dev/flink_management_iam.tf`) | Listado sin tipo de recurso |
+| `CreateFlinkApplication` | `kinesisanalytics:CreateApplication` | Grupo de gestión de Flink | Sin ARN aplicable antes de crear; acotada por `aws:RequestTag` (Project, Environment) y `aws:TagKeys` |
+| `ReadCostExplorer` | `ce:GetCostAndUsage` | Grupo humano de consulta de costos (`billing_readonly`) | Admite el recurso `billingview`, pero se mantiene `*` en una política de lectura de costos para personas, sin acceso a datos |
+
+Son cuatro acciones de listado, una creación acotada por etiquetas y una consulta de costos. El único componente del pipeline con un comodín es el rol de Redshift, y solo para `kinesis:ListStreams`. Esta revisión es estática: los permisos efectivos en AWS no se comprobaron en ejecución.
+
+## 14. Evidencias y resultados (gen5b y gen6)
+
+### 14.1 Qué valida cada ejecución
+
+| Ejecución | Código | Qué acredita |
+|---|---|---|
+| **gen5b — corrida definitiva** (9–10/12) | Clon limpio en `ae1ab8d`, actualizado con `pull --ff-only` a `918a55b` y `52119e0` (correcciones publicadas durante la corrida) | Funcionamiento integral, recuperación, replay, observabilidad y conciliación; origen de las capturas obligatorias |
+| **gen6 — prueba complementaria** (10/12) | Clon limpio en `523556b` | Que el procedimiento versionado (scripts, `-ApplyTool tflocal`, herramientas auxiliares y apagado) funciona de punta a punta en un laboratorio nuevo, con un lote de humo de 10 registros |
+| **Lote de ejemplo de la sección 9** (10/12) | Sin infraestructura | Generación del `lote-01` (60 registros) y cálculo independiente de esperados, ejecutados sin red: misma huella y mismos esperados que en la corrida definitiva |
+| **Validación declarativa AWS** (10/12) | Código `terraform/` idéntico al de gen5b; repetida sobre `4fda868` | `fmt`, `init -backend=false` y `validate`; estática y posterior a la corrida |
+| **Correcciones posteriores** (`4fda868`) | Sin infraestructura | Retiro de la publicación a AWS real de `producer_flink.py`, traslado de auxiliares a `legacy/`, imagen PostgreSQL por digest, DDL de cuarentena y comentario IAM; probadas sin red con pytest (133 aprobadas y 16 omitidas). Maven no se repitió: el código Java no cambió |
+
+**Alcance de la reproducibilidad.** gen6 validó el procedimiento versionado, pero con un lote de humo de 10 registros, no con el `lote-01` de 60 registros que usa hoy la sección 9. De ese lote se verificaron sin red la generación y los esperados; su publicación y conciliación completas se ejecutaron en gen4 y gen5b. Los comandos auxiliares que la guía agrega para operar y verificar (variables de sesión, controles de código de salida, selección del JobID, `Show-CapstoneWatermark`, consulta 06c mediante `docker compose exec` y carpeta del replay) se revisaron estáticamente contra el código, pero no se ejecutaron literalmente en una nueva corrida integral. Por lo tanto, no se afirma que la receta actual se haya ejecutado completa tal como está escrita.
+
+**Resultados de pruebas por commit.** Maven 34/34 corresponde a los clones de gen5b (`918a55b`; `52119e0` no modificó código Java) y gen6 (`523556b`); pytest 133 aprobadas y 16 omitidas, a `4fda868`; pytest 128 aprobadas y 16 omitidas, a gen6.
+
+Ningún commit posterior a `523556b` se ejecutó de punta a punta. `4fda868` no cambia el job, el consumidor, la conciliación ni la infraestructura local: sus cambios en Terraform son solo comentarios.
+
+### 14.2 Corrida definitiva gen5b
+
+Laboratorio `data-engineering-capstone-gen5b` (LocalStack 4572, PostgreSQL 5437, Flink UI 8085), con `.env`, `.venv`, JAR e imágenes propios del clon.
+
+| Etapa | Resultado |
 |---|---|
-| Activación | `enable_redshift=false` por defecto y condicionada a `enable_streaming` |
-| Namespace / base | Base `analytics` |
-| Administración | Usuario `redshiftadmin`, `manage_admin_password=true` |
-| Workgroup | Capacidad base configurada de 8 RPU |
-| Red | Dos subredes privadas existentes, `publicly_accessible=false`, `enhanced_vpc_routing=false` |
-| Security group | Entrada TCP 5439 desde el CIDR de la VPC; salida HTTPS 443 |
-| IAM | Trust para Redshift y Redshift Serverless; permisos de lectura de Kinesis y Glue |
-| Outputs | Condicionales a la activación del módulo |
+| Infraestructura | Bootstrap 4/4; modular 25/25 con `tflocal apply` literal del plan auditado; idempotencia 0 cambios |
+| Compilación y job | Maven 34/34 en el clon; Submit controlado; un único job RUNNING |
+| Integración | 3 lotes y un duplicado, publicados por fases (91 registros); ver la tabla de granularidad (11.4) |
+| Bronze | 91/91 por contenido y multiplicidad en 19 objetos; 0 faltantes, 0 sobrantes, sin duplicaciones de entrega |
+| Recuperación automática de Flink | Falla del TaskManager; restauración desde `chk-8` con el mismo JobID; la ventana abierta se completó y un duplicado posterior se descartó |
+| Restauración manual de Flink | Cancelación y Submit con `-RestoreFromCheckpoint` (`chk-11`, `no_claim`): job `161fbf3c98a3713b4de4ad4858f446bb`; avance verificado (watermark ≥ 12:06:04.999) antes de los tardíos de `lote-03` |
+| Replay del consumidor | Ambos shards; 0 filas válidas o rechazadas nuevas; checkpoints sin cambios |
+| Observabilidad | `millis_behind_latest` 0; lag Kinesis→PostgreSQL p50 ≈ 440 ms y p95 768–821 ms por shard (máximo 2,2 s); publicación → commit en Iceberg 16–56 s (checkpoint de 60 s); frescura de la vista OK |
+| Conciliación | 12 grupos `OK`, diferencia 0 / 0.00, lectura estable; negativos `MISMATCH` sobre datos reales (ventana abierta incluida y lote omitido); `SPLIT` cubierto por 26 pruebas del SQL real en DuckDB |
 
-La política incluye `kinesis:DescribeStream`, `DescribeStreamSummary`, `GetRecords`, `GetShardIterator` y `ListShards`, además de `ListStreams` con `Resource="*"`. Los permisos de Glue se restringen al catálogo, base Lakehouse y tablas correspondientes. Se contempla `kms:Decrypt` opcional según la configuración; el stream existente utiliza `alias/aws/kinesis`. Los ARN y la cuenta se resuelven dinámicamente.
+**Capturas obligatorias** (en `evidencias/proyecto-final/`, de la misma ejecución):
 
-Desde la raíz, con el paquete AWS de Flink reconstruido si la configuración requiere leer su hash (ver Pre-entrega 05), se ejecutó:
+| Captura | Muestra |
+|---|---|
+| [06a — Flink UI: job](evidencias/proyecto-final/06a_flink_ui_job_gen5b.png) | Job `161fbf3c…` RUNNING con sus tareas |
+| [06b — Flink UI: checkpoints](evidencias/proyecto-final/06b_flink_ui_checkpoints_gen5b.png) | Checkpoints completados, 0 fallidos y `Restored: 1` (la restauración manual) |
+| [06c — PostgreSQL: llegada y lag](evidencias/proyecto-final/06c_postgresql_arrival_lag_gen5b.png) | `arrival_timestamp`, lag por shard, checkpoints del consumidor y frescura de la vista |
+| [06d — DuckDB sobre Iceberg](evidencias/proyecto-final/06d_duckdb_iceberg_conciliacion_gen5b.png) | Datos persistidos en Iceberg y conciliación de 12 grupos `OK`; salida completa en [`06d_reconcile_captura.json`](evidencias/proyecto-final/06d_reconcile_captura.json) |
+
+**Excepciones de Flink.** Las capturas no muestran la pestaña *Exceptions*. La ausencia de excepciones del job `161fbf3c…` se respalda con dos registros textuales de la API REST: la evidencia 13 (0 excepciones inmediatamente después de la restauración) y la evidencia 18 (0 excepciones al cierre de las pruebas). Son medidas distintas: 0 checkpoints fallidos no implica 0 reinicios ni 0 excepciones. El job anterior, `c2e28c0e…`, registró las dos excepciones esperadas de la falla inducida del TaskManager y su recuperación automática.
+
+**Evidencias textuales.** Las salidas completas (conciliaciones, recuperación, replay, observabilidad, Bronze, validación de Terraform) se conservan fuera del repositorio, en el directorio privado de la corrida, con su SHA256. Sus resultados se transcriben en esta sección y en el DAAT.
+
+### 14.3 Prueba complementaria gen6
+
+Laboratorio `data-engineering-capstone-gen6` (LocalStack 4573, PostgreSQL 5438, Flink UI 8086), clon nuevo, siguiendo el procedimiento versionado en `523556b` con un lote de humo propio (no el `lote-01` de la sección 9).
+
+| Etapa | Resultado |
+|---|---|
+| Entorno | `pip install -r requirements-dev.txt` código 0; pytest 128 aprobadas y 16 omitidas; Maven 34/34 |
+| Infraestructura | Bootstrap 4/4; plan 25/0/0 aplicado con `-ApplyTool tflocal` (`tflocal apply` literal, código 0); hash del plan intacto; idempotencia 0 cambios |
+| Servicios y job | Imágenes construidas desde el clon; Submit Plan con 14 controles; un job RUNNING; perfil `pipeline` saludable; checkpoints sin fallos ni excepciones |
+| Lote de humo | 10 registros: 6 válidos, 2 avances, 1 JSON truncado y 1 duplicado exacto (`publish_manifest.py duplicate`); rechazos de huella incorrecta y de falta de confirmación comprobados antes de la red; watermark verificado antes de `late_invalid` |
+| Bronze | `OK`: 10/10 en 6 objetos |
+| PostgreSQL | 8 filas únicas y 1 rechazado; `millis_behind_latest` 0 |
+| Conciliación | Ventana 13:30: 2 grupos `OK`, diferencia 0 / 0.00, frescura OK |
+| Apagado | `stop` ordenado de los servicios; contenedores y volúmenes conservados |
+
+gen6 no reemplaza a gen5b ni repite su recuperación y replay.
+
+### 14.4 Pruebas sin infraestructura
+
+| Suite | Cubre |
+|---|---|
+| `mvn -B -f flink-app\pom.xml package` (34) | Contrato con la fixture compartida, watermarks, deduplicación, tardíos, TTL, cuarentena, construcción del grafo, `RuntimeConfig` y propiedades de Terraform |
+| `tests/test_event_contract.py`, `test_capstone_producer.py`, `test_producer_flink.py` | Contrato común, productor (cierre de ventanas, fases, huella, aislamiento) y bloqueo de la publicación histórica |
+| `tests/test_ingest_consumer.py` | Bucle con Kinesis simulado y, con base efímera, persistencia atómica, rollback, idempotencia, refresco y matriz de permisos |
+| `tests/test_reconcile_batch.py` | OK, MISMATCH, SPLIT, ausencias, promedios y frescura sobre tablas temporales de DuckDB con el SQL real |
+| `tests/test_verify_idempotent_replay.py`, `test_verify_idempotent_replay_pg.py` | Replay y su conexión de auditoría (la segunda, sobre PostgreSQL efímero) |
+| `tests/test_reproducibility_tools.py` | Esperados independientes, publicador de manifiestos y verificación de Bronze, con los lotes de la corrida |
+| `tests/test_iceberg_ddl.py` | DDL de referencia contra los esquemas Java |
+| `tests/submit/*.ps1`, `tests/deploy/*.ps1` | Controles del submit y de `-ApplyTool tflocal` |
+
+Las pruebas de integración se omiten salvo `CAPSTONE_TEST_PG_EPHEMERAL=1`: entonces corren sobre un PostgreSQL 16 efímero (`--rm`, tmpfs, puerto aleatorio) inicializado con los mismos scripts del Compose, y rechazan los puertos de los laboratorios.
+
+## 15. Validación declarativa de AWS
+
+Sin backend remoto, sin credenciales y sin `plan`, `apply` ni consultas a AWS, con un directorio de datos de Terraform aislado:
 
 ```powershell
-terraform -chdir=environments/dev init -backend=false -input=false
-terraform -chdir=environments/dev validate
+$env:TF_DATA_DIR = Join-Path $env:TEMP 'tf-dev-validate'      # directorio nuevo, fuera del repositorio
+terraform fmt -check -recursive terraform
+terraform -chdir=terraform/environments/dev init -backend=false -input=false -lockfile=readonly
+terraform -chdir=terraform/environments/dev validate
+Remove-Item Env:\TF_DATA_DIR
 ```
 
-Resultado: provider AWS 6.68.0 y `Success! The configuration is valid.` Validación estática con `-backend=false`, sin `plan` ni `apply` en AWS; Redshift no se desplegó para evitar costos.
-
-Para una futura migración a AWS, validar requisitos de AZ, IP disponibles y conectividad de Redshift hacia Kinesis; completar y revisar permisos de S3, KMS y Lake Formation cuando correspondan. La configuración histórica del backend S3 conserva `dynamodb_table` para el bloqueo del estado; esta opción está deprecada. Se deja pendiente una migración controlada a `use_lockfile`, con revisión de permisos y compatibilidad, sin alterar el backend remoto durante la 06. La capacidad base de 8 RPU es un parámetro de diseño y no una estimación de costo: antes de habilitar Redshift deben evaluarse cargos por cómputo, almacenamiento y servicios asociados, además de confirmar los requisitos de red para las dos subredes privadas configuradas.
-
-### Seguridad, operación y control de costos
-
-- Mantener `.env`, tokens, contraseñas, estados/planes Terraform, dumps, backups y artefactos compilados fuera del control de versiones. Verificar `.gitignore`, staging y capturas antes de publicar. No documentar valores reales de credenciales.
-- Las credenciales ficticias de AWS y las conexiones sin SSL corresponden exclusivamente al laboratorio local. Los servicios del host utilizan direcciones de loopback; no exponerlos a una red pública.
-- Los roles PostgreSQL separan administración, ingesta, catálogo, refresco y lectura. La inicialización con credenciales nuevas se validó aisladamente; no modifica automáticamente un volumen existente.
-- No se crearon recursos AWS reales en las pruebas de la 06. Revisar Billing de manera independiente para los recursos conservados de entregas anteriores; no se afirma costo AWS cero.
-- Para una pausa del entorno original, utilizar `docker compose stop`. Si se necesita reanudar esas mismas instancias, `docker compose start` evita la recreación; no asume la configuración nueva ni recupera automáticamente el job Flink. Revisar estado del catálogo, S3 y checkpoints antes de reenviar eventos.
-- No ejecutar `docker compose down -v`, `docker system prune` ni `terraform destroy` sobre el entorno conservado. Las pruebas aisladas usan contenedores y volúmenes independientes.
-
-### Limitaciones y evolución hacia el Proyecto Final
-
-- Consumo caliente manual por lotes de hasta 100 registros por shard; queda pendiente su operación continua como servicio y la validación de la red interna de Docker.
-- Los eventos inválidos interrumpen el procesamiento del lote. La tabla de rechazados aún no está conectada al flujo. Quedan pendientes manejo de errores, trazabilidad de conflictos de contenido y validación más exhaustiva del contrato.
-- La política de UUID en PostgreSQL conserva la primera aparición. Para el Proyecto Final, evaluar deduplicación en Flink/Iceberg, consumidores concurrentes y resharding. La prueba de UUID se ejecutó con registros sintéticos mediante un bloque temporal, y los tests unitarios del productor cubren principalmente el contrato original; ampliar la cobertura automatizada del contrato Lakehouse.
-- Los checkpoints de Flink no eran externamente accesibles; queda por validar su recuperación desde estado persistido y el rendimiento sostenido. La fuente `TRIM_HORIZON` y el sink append-only pueden reprocesar datos si se reinicia el job sin estado.
-- El lag y freshness corresponden a una ejecución manual diferida, no a un SLA. Las consultas de monitoreo ejecutadas se recuperaron de las evidencias 28 y 29. RAW y MV coincidieron durante el control de seis filas; tras las pruebas auxiliares, RAW llegó a nueve y no se verificó un refresco posterior. El refresco no es un servicio administrado.
-- La imagen `latest` de LocalStack no fija una versión inmutable.
-- Queda pendiente la ejecución completa desde un clon limpio con volúmenes nuevos. La inicialización automática de PostgreSQL y las autenticaciones se validaron de forma aislada; el entorno original se conservó sin reiniciarlo con la nueva configuración.
-- La variante Redshift es exclusivamente Terraform validado estáticamente. Para un futuro despliegue, comprobar conectividad y requisitos de red, crear los esquemas externos y las vistas de streaming, y medir rendimiento y costos.
-
-### Evidencias de la Pre-entrega 06
-
-Índice de las 44 capturas de la ejecución local y de las validaciones aisladas, numeradas hasta 43 (04a y 04b son archivos distintos). La ubicación prevista para los enlaces relativos es `evidencias/preentrega-06/`; verificar la presencia física, nombres y ausencia de secretos antes de publicar.
-
-| ID | Evidencia |
+| Control | Resultado (Terraform 1.16.5, proveedor AWS 6.68.0) |
 |---|---|
-| 01 | [01_entorno_local_integrado.png](evidencias/preentrega-06/01_entorno_local_integrado.png) |
-| 02 | [02_terraform_plan_localstack.png](evidencias/preentrega-06/02_terraform_plan_localstack.png) |
-| 03 | [03_terraform_apply_localstack.png](evidencias/preentrega-06/03_terraform_apply_localstack.png) |
-| 04a | [04a_s3_versionado.png](evidencias/preentrega-06/04a_s3_versionado.png) |
-| 04b | [04b_kinesis_activo_dos_shards.png](evidencias/preentrega-06/04b_kinesis_activo_dos_shards.png) |
-| 05 | [05_postgresql_esquema_analytics_tablas.png](evidencias/preentrega-06/05_postgresql_esquema_analytics_tablas.png) |
-| 06 | [06_postgresql_roles_minimo_privilegio.png](evidencias/preentrega-06/06_postgresql_roles_minimo_privilegio.png) |
-| 07 | [07_consumidor_permisos_efectivos.png](evidencias/preentrega-06/07_consumidor_permisos_efectivos.png) |
-| 08 | [08_duckdb_permisos_efectivos.png](evidencias/preentrega-06/08_duckdb_permisos_efectivos.png) |
-| 09 | [09_flink_permisos_efectivos.png](evidencias/preentrega-06/09_flink_permisos_efectivos.png) |
-| 10 | [10_refresh_permisos_efectivos.png](evidencias/preentrega-06/10_refresh_permisos_efectivos.png) |
-| 11 | [11_consumidor_conexion_postgresql.png](evidencias/preentrega-06/11_consumidor_conexion_postgresql.png) |
-| 12 | [12_refresh_conexion_postgresql.png](evidencias/preentrega-06/12_refresh_conexion_postgresql.png) |
-| 13 | [13_duckdb_conexion_postgresql.png](evidencias/preentrega-06/13_duckdb_conexion_postgresql.png) |
-| 14 | [14_flink_job_running.png](evidencias/preentrega-06/14_flink_job_running.png) |
-| 15 | [15_productor_eventos_kinesis.png](evidencias/preentrega-06/15_productor_eventos_kinesis.png) |
-| 16 | [16_flink_checkpoints_completados.png](evidencias/preentrega-06/16_flink_checkpoints_completados.png) |
-| 17 | [17_iceberg_datos_y_metadatos_localstack.png](evidencias/preentrega-06/17_iceberg_datos_y_metadatos_localstack.png) |
-| 18 | [18_jdbc_catalog_postgresql.png](evidencias/preentrega-06/18_jdbc_catalog_postgresql.png) |
-| 19 | [19_duckdb_consulta_iceberg_local.png](evidencias/preentrega-06/19_duckdb_consulta_iceberg_local.png) |
-| 20 | [20_consumidor_kinesis_postgresql.png](evidencias/preentrega-06/20_consumidor_kinesis_postgresql.png) |
-| 21 | [21_postgresql_eventos_raw.png](evidencias/preentrega-06/21_postgresql_eventos_raw.png) |
-| 22 | [22_postgresql_checkpoints_persistidos.png](evidencias/preentrega-06/22_postgresql_checkpoints_persistidos.png) |
-| 23 | [23_consumidor_reanudacion_checkpoint.png](evidencias/preentrega-06/23_consumidor_reanudacion_checkpoint.png) |
-| 24 | [24_consumidor_idempotencia_replay.png](evidencias/preentrega-06/24_consumidor_idempotencia_replay.png) |
-| 25 | [25_postgresql_refresh_vista_materializada.png](evidencias/preentrega-06/25_postgresql_refresh_vista_materializada.png) |
-| 26 | [26_postgresql_vista_materializada_conversiones.png](evidencias/preentrega-06/26_postgresql_vista_materializada_conversiones.png) |
-| 27 | [27_postgresql_refresh_periodico.png](evidencias/preentrega-06/27_postgresql_refresh_periodico.png) |
-| 28 | [28_postgresql_monitoreo_lag.png](evidencias/preentrega-06/28_postgresql_monitoreo_lag.png) |
-| 29 | [29_postgresql_monitoreo_freshness.png](evidencias/preentrega-06/29_postgresql_monitoreo_freshness.png) |
-| 30 | [30_duckdb_join_postgresql_iceberg.png](evidencias/preentrega-06/30_duckdb_join_postgresql_iceberg.png) |
-| 31 | [31_postgresql_fallo_rollback_recuperacion.png](evidencias/preentrega-06/31_postgresql_fallo_rollback_recuperacion.png) |
-| 32 | [32_productor_eventos_ambos_shards.png](evidencias/preentrega-06/32_productor_eventos_ambos_shards.png) |
-| 33 | [33_consumidor_procesamiento_ambos_shards.png](evidencias/preentrega-06/33_consumidor_procesamiento_ambos_shards.png) |
-| 34 | [34_postgresql_checkpoints_ambos_shards.png](evidencias/preentrega-06/34_postgresql_checkpoints_ambos_shards.png) |
-| 35 | [35_consumidor_idempotencia_ambos_shards.png](evidencias/preentrega-06/35_consumidor_idempotencia_ambos_shards.png) |
-| 36 | [36_terraform_validate_redshift_serverless.png](evidencias/preentrega-06/36_terraform_validate_redshift_serverless.png) |
-| 37 | [37_sql_consolidado_ejecucion_desde_cero.png](evidencias/preentrega-06/37_sql_consolidado_ejecucion_desde_cero.png) |
-| 38 | [38_sql_consolidado_objetos_reconstruidos.png](evidencias/preentrega-06/38_sql_consolidado_objetos_reconstruidos.png) |
-| 39 | [39_sql_consolidado_reejecucion_correcta.png](evidencias/preentrega-06/39_sql_consolidado_reejecucion_correcta.png) |
-| 40 | [40_postgresql_inicializacion_automatica.png](evidencias/preentrega-06/40_postgresql_inicializacion_automatica.png) |
-| 41 | [41_postgresql_autenticacion_usuarios_servicio.png](evidencias/preentrega-06/41_postgresql_autenticacion_usuarios_servicio.png) |
-| 42 | [42_tests_regresion_productor_flink.png](evidencias/preentrega-06/42_tests_regresion_productor_flink.png) |
-| 43 | [43_postgresql_idempotencia_uuid_repetidos.png](evidencias/preentrega-06/43_postgresql_idempotencia_uuid_repetidos.png) |
+| `terraform fmt -check -recursive` | Código 0 |
+| `init -backend=false -lockfile=readonly` (`dev` y `local`) | Código 0; lock files sin cambios |
+| `terraform validate` (`dev` y `local`) | `Success! The configuration is valid.` |
 
-### Resultado de la Pre-entrega 06
+`validate` cubre la sintaxis, los tipos y las referencias de todos los recursos, incluidos `aws_kinesisanalyticsv2_application`, `aws_glue_catalog_database`, `aws_glue_catalog_table`, `aws_redshiftserverless_namespace` y `aws_redshiftserverless_workgroup`. No comprueba cuotas, permisos efectivos, disponibilidad de servicios por región ni el comportamiento en ejecución.
 
-Se verificó la arquitectura local **Python/Boto3 → Kinesis LocalStack → Flink/Iceberg + PostgreSQL → DuckDB**, con persistencia histórica y caliente, permisos diferenciados, checkpoints por shard, idempotencia y recuperación transaccional del consumidor. La consulta integrada confirmó la consistencia de cantidades, importes y promedios en la ventana cerrada de prueba. Se validó la inicialización aislada de PostgreSQL, el SQL consolidado y los tests de regresión e idempotencia por UUID. El módulo Redshift Serverless e IAM se incorporó al código Terraform de AWS y superó `terraform validate`, sin despliegue real.
+**Verificaciones AWS pendientes**, fuera del alcance del Capstone y necesarias antes de habilitar un despliegue real: plan revisado en una cuenta autorizada, conectividad de red, permisos efectivos de Glue, S3 y KMS, arranque de la aplicación de Managed Flink con el JAR y Streaming Ingestion de Redshift sobre el stream.
 
-El informe técnico de esta etapa se entrega por separado con el nombre solicitado `CheckPoint_Redshift_Apellido_Nombre.pdf` y complementa este README.
+## 16. Apagado seguro y limitaciones
+
+### 16.1 Apagado
+
+LocalStack corre con `PERSISTENCE=0` y el JobManager no tiene HA. Al detener el laboratorio se pierden los recursos emulados (stream, Firehose, Bronze y warehouse Iceberg en S3) y el historial REST de los jobs. Los contenedores y los volúmenes de PostgreSQL y de checkpoints se conservan, pero **no permiten reanudar** el laboratorio: no debe asumirse que los recursos emulados sobreviven a un apagado. Para continuar se reconstruye con un proyecto nuevo. Por eso se resguarda primero y se detiene después.
+
+1. **Confirmar que no hay operaciones en curso:** ninguna publicación, Terraform ni Maven ejecutándose; sin intenciones de submit pendientes en `flink-submits\`; checkpoints del job sin ejecución en curso (`counts.in_progress` = 0); `millis_behind_latest` 0 en ambos shards.
+2. **Resguardar fuera de Docker** lo indicado en la sección 9.10.
+3. **Detener en orden** con `stop`, en la sesión del laboratorio. Nunca `down -v`, `rm -v` ni `destroy`.
+
+```powershell
+docker compose --profile pipeline stop ingest-consumer mv-refresh   # SIGTERM: cierre ordenado (plazo de 30 s definido en Compose)
+docker compose stop -t 30 taskmanager jobmanager                   # checkpoints retenidos en el volumen
+docker compose stop postgres
+docker compose stop localstack                                      # con PERSISTENCE=0, los recursos emulados se pierden
+```
+
+**Resultado validado en gen6.** Los servicios se detuvieron en este orden y los contenedores y volúmenes quedaron conservados (`chk-4` en el volumen de checkpoints). Con el plazo predeterminado de `stop` (10 s), el JobManager y LocalStack terminaron con código 137 (SIGKILL). El plazo de 30 s recomendado para Flink no se probó.
+
+**Detener antes de cerrar Docker Desktop.** Si Docker se cierra con el laboratorio en marcha, al volver a abrirlo el daemon reinicia `ingest-consumer` y `mv-refresh` (política `on-failure`) sin sus dependencias: no escriben datos, pero reintentan hasta agotar sus 5 reinicios. Un `stop` explícito lo evita.
+
+### 16.2 Limitaciones
+
+- **Solo laboratorio local.** La arquitectura AWS se validó estáticamente; no hay pruebas de despliegue, permisos efectivos ni rendimiento en AWS.
+- **Emulador.** LocalStack no reproduce cuotas, latencias ni comportamiento de escalado de AWS; las cifras de lag, latencia y limitación de cupo no se extrapolan. `MillisBehindLatest` y `ApproximateArrivalTimestamp` provienen del emulador; Iterator Age de CloudWatch no está disponible.
+- **Persistencia y alta disponibilidad.** `PERSISTENCE=0`, un único TaskManager y JobManager sin HA.
+- **Watermark tras restaurar.** No forma parte del checkpoint; en producción puede generar agregados parciales hasta que vuelve a avanzar; la conciliación los informa como `SPLIT` o, si hay diferencias, como `MISMATCH`.
+- **Deduplicación.** Flink deduplica dentro de un horizonte de 24 h en tiempo de procesamiento; PostgreSQL, sin vencimiento. No hay exactly-once global entre ramas.
+- **Importes.** `transaction_metrics` guarda importes y promedios como `double`; la conciliación redondea a centavos antes de comparar. El redondeo de valores en el límite (por ejemplo, un promedio de 1896.195) depende de la representación binaria y se documenta en el DAAT.
+- **Snapshots de Iceberg.** El sink confirma snapshots también en checkpoints sin filas nuevas; no afecta los resultados, pero aumenta la metadata.
+- **Medidas sintéticas.** `end_to_end_latency_seconds` incluye el atraso deliberado de los eventos de prueba.
+- **Artefactos.** El JAR no es reproducible byte a byte entre compilaciones (mismo tamaño, hash distinto).
+- **Alcance de las pruebas.** Distribución entre dos shards con `--partition-key transaction_id`; la concentración en un shard está disponible en el productor, pero no se ejecutó una prueba de saturación. El consumidor no ordena shards padre e hijo tras un resharding, que no se usa en el laboratorio.
+- **DDL Iceberg.** Los scripts de `sql/iceberg/` son documentales y no se ejecutaron.
+
+## 17. Documentación complementaria
+
+| Documento | Contenido |
+|---|---|
+| [docs/HISTORIAL_CAPSTONE.md](docs/HISTORIAL_CAPSTONE.md) | Desarrollo cronológico del Capstone: laboratorios gen3 a gen6, incidencias (colisión de UID, classloader del driver JDBC, defectos corregidos durante la corrida), decisiones, resultados intermedios y procedimientos históricos |
+| [README_PREENTREGAS.md](README_PREENTREGAS.md) | Arquitecturas, procedimientos y evidencias de las seis pre-entregas, con rutas y comandos de cada etapa |
+| DAAT (`Gabriela_Baruzzo_Capstone_RealTime.pdf`) | Documento de arquitectura y auditoría técnica: diagramas, configuración crítica, análisis de fallos, trade-offs y plan de migración a AWS. Se presenta como PDF separado del repositorio |
