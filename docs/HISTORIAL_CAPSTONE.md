@@ -8,6 +8,7 @@
 - **Referencias internas.** Expresiones como "este README", "más abajo" o "la sección siguiente" se refieren a ese documento original. Los estados "pendiente" de cada sección reflejan el momento en que se escribieron; la columna "Superado en" de la cronología indica dónde se resolvieron.
 - **Laboratorios.** Cada generación (gen3, gen4, gen5b, gen6) es un proyecto Docker Compose independiente. Con `PERSISTENCE=0` y sin HA de Flink, ninguno se reinició para continuar: cada etapa nueva se reconstruyó desde cero y las anteriores se conservaron sin modificar. Sus evidencias están fuera del repositorio, en el directorio privado de ejecución de cada laboratorio.
 - **Pre-entregas.** La evolución de las seis pre-entregas está en [README_PREENTREGAS.md](../README_PREENTREGAS.md).
+- **Checklist interno.** Las menciones a `CHECKLIST_FINAL.md` corresponden al seguimiento interno de requisitos y evidencias usado durante el desarrollo. Ese archivo dejó de publicarse en el repositorio vigente al cerrar el proyecto; sus versiones anteriores permanecen en el historial de Git. Los resultados y las evidencias que registraba se presentan en el [README](../README.md) y en el DAAT.
 
 ## Cronología resumida
 
@@ -1913,7 +1914,7 @@ de aceptación correspondientes al Proyecto Final.
 El seguimiento detallado de los criterios de aceptación
 y sus evidencias se mantiene en:
 
-[Checklist del Proyecto Final](../CHECKLIST_FINAL.md)
+`CHECKLIST_FINAL.md` (seguimiento interno; no se publica en el repositorio vigente).
 
 ## Evidencias
 

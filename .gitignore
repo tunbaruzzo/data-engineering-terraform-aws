@@ -133,3 +133,6 @@ legacy/flink/target-experiment/
 legacy/flink/package/
 legacy/flink/application.zip
 legacy/flink/application-pre*.zip
+# Artefactos compilados y archivos CSV (pueden contener credenciales exportadas)
+*.jar
+*.csv

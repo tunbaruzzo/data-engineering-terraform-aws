@@ -1050,5 +1050,4 @@ docker compose stop localstack                                      # con PERSIS
 |---|---|
 | [docs/HISTORIAL_CAPSTONE.md](docs/HISTORIAL_CAPSTONE.md) | Desarrollo cronológico del Capstone: laboratorios gen3 a gen6, incidencias (colisión de UID, classloader del driver JDBC, defectos corregidos durante la corrida), decisiones, resultados intermedios y procedimientos históricos |
 | [README_PREENTREGAS.md](README_PREENTREGAS.md) | Arquitecturas, procedimientos y evidencias de las seis pre-entregas, con rutas y comandos de cada etapa |
-| [CHECKLIST_FINAL.md](CHECKLIST_FINAL.md) | Seguimiento interno de requisitos, criterios y evidencias; no es necesario para reproducir el sistema |
 | DAAT (`Gabriela_Baruzzo_Capstone_RealTime.pdf`) | Documento de arquitectura y auditoría técnica: diagramas, configuración crítica, análisis de fallos, trade-offs y plan de migración a AWS (en elaboración) |
